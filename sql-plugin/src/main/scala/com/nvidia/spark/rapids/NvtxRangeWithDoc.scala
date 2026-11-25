@@ -708,10 +708,12 @@ object NvtxRegistry {
 
   // Variant extraction (try_variant_get)
   val VARIANT_EXTRACT: NvtxId = NvtxId("variant extract", NvtxColor.DARK_GREEN,
-    "Extracting the raw values of one or more Variant paths in one cuDF call")
+    "Extracting one or more Variant paths in one cuDF call, as raw values or decoded to " +
+      "their target types")
 
   val VARIANT_DECODE: NvtxId = NvtxId("variant decode", NvtxColor.GREEN,
-    "Decoding one extracted Variant field to its target type, including its coverage check")
+    "Decoding one extracted Variant field to its target type, or checking one that the " +
+      "extraction decoded, including its coverage check")
 
   val VARIANT_COVERAGE: NvtxId = NvtxId("variant coverage", NvtxColor.YELLOW,
     "Deciding whether a decoded Variant field needs Spark's CPU semantics for any row")
