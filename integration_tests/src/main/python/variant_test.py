@@ -192,7 +192,7 @@ def test_variant_cpu_rows_convert_to_gpu():
 @validate_execs_in_gpu_plan('GpuProjectExec')
 @pytest.mark.parametrize('value,metadata,error', [
     pytest.param(b'', b'\x01\x00\x00', 'MALFORMED_VARIANT', id='empty-value'),
-    # cuDF checks the metadata only for object keys. Spark rejects version 2 for any path.
+    # Spark rejects metadata version 2 for any path, before it reads the path.
     pytest.param(b'\x03\x01\x00\x02\x0c\x01', b'\x02\x00\x00', 'MALFORMED_VARIANT',
                  id='bad-metadata-version'),
     # cuDF reports MISSING_PATH when a path step meets a type ID that Spark does not recognize.
@@ -1576,3 +1576,95 @@ def test_variant_combined_keeps_and_or_right_side_lazy(combined, use_filter):
         conf={'spark.sql.adaptive.enabled': 'false',
               'spark.sql.constraintPropagation.enabled': 'false',
               _combined_variant_get_key: str(combined).lower()})
+
+
+# Raw Variant objects for the object field lookup tests. Spark scans objects below 32 fields slot
+# by slot, reads each slot's key from the metadata dictionary (an id outside it is malformed) and
+# takes the first match; from 32 fields it binary-searches the slots and reads only the probed
+# ones. Spark and parse_json never write unsorted or out-of-range ids, so these bytes are built by
+# hand, as in the customer probes of NVIDIA/cudf-spark#25454.
+_id_metadata = bytes([1, 1, 0, 2]) + b'id'
+_aa_id_metadata = bytes([1, 2, 0, 2, 4]) + b'aaid'
+
+
+def _two_field_object(first_id, second_id):
+    # Two INT8 fields, 7 and 8, with the given field ids.
+    return bytes([2, 2, first_id, second_id, 0, 2, 4, 12, 7, 12, 8])
+
+
+_k40_keys = [('k%02d' % i).encode() for i in range(40)]
+_k40_metadata = bytes([1, 40] + [3 * i for i in range(41)]) + b''.join(_k40_keys)
+
+
+def _k40_object(ids):
+    # 40 fields; slot i holds the INT8 value i, whatever its id.
+    return bytes([2, 40] + list(ids) + [2 * i for i in range(41)] +
+                 [b for i in range(40) for b in (12, i)])
+
+
+_sorted40 = list(range(40))
+_object_lookup_params = [
+    pytest.param(_id_metadata, _two_field_object(127, 0), '$.z', 'bigint', 'MALFORMED_VARIANT',
+                 id='original_invalid_id_missing'),
+    pytest.param(_aa_id_metadata, _two_field_object(127, 1), '$.z', 'bigint',
+                 'MALFORMED_VARIANT', id='invalid_id_missing'),
+    pytest.param(_aa_id_metadata, _two_field_object(1, 0), '$.id', 'bigint', None,
+                 id='unsorted_present'),
+    pytest.param(_aa_id_metadata, _two_field_object(127, 1), '$.id', 'int', 'MALFORMED_VARIANT',
+                 id='all_native_success_invalid_id'),
+    pytest.param(_aa_id_metadata, _two_field_object(0, 127), '$.aa', 'bigint', None,
+                 id='invalid_id_after_match'),
+    # k20 is found through slots 19, 29, 24, 21 and 20.
+    pytest.param(_k40_metadata, _k40_object(reversed(_sorted40)), '$.k20', 'bigint', None,
+                 id='40_fields_unsorted_present'),
+    pytest.param(_k40_metadata, _k40_object(reversed(_sorted40)), '$.k05', 'bigint', None,
+                 id='40_fields_unsorted_not_probed'),
+    pytest.param(_k40_metadata, _k40_object([99] + _sorted40[1:]), '$.k20', 'bigint', None,
+                 id='40_fields_invalid_id_not_probed'),
+    pytest.param(_k40_metadata, _k40_object(_sorted40[:29] + [99] + _sorted40[30:]), '$.k20',
+                 'bigint', 'MALFORMED_VARIANT', id='40_fields_invalid_id_probed'),
+]
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('metadata,value,path,target,error', _object_lookup_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_object_lookup_matches_spark(metadata, value, path, target, error,
+                                                     combined):
+    from pyspark.sql.types import VariantVal
+
+    # A second extraction of the same path makes the projection combinable.
+    rows = [(i, VariantVal(value, metadata)) for i in range(4)] + [(4, None)]
+
+    def make_df(spark):
+        return spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
+                                     'id int, v variant').selectExpr(
+            'id', f"try_variant_get(v, '{path}', '{target}') AS x",
+            f"try_variant_get(v, '{path}', 'smallint') AS y")
+
+    conf = {'spark.sql.adaptive.enabled': 'false',
+            'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            'spark.rapids.sql.metrics.level': 'DEBUG',
+            _combined_variant_get_key: str(combined).lower()}
+    if error is None:
+        # cuDF looks the fields up as Spark does, so no row needs the CPU bridge.
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            make_df, exist_classes='GpuProjectExec,GpuVariantGet', conf=conf,
+            require_non_empty=True,
+            gpu_plan_assertion=lambda cpu, gpu: _assert_decimal_bridge(gpu, False))
+    else:
+        def do_it(spark, require_gpu=False):
+            df = make_df(spark)
+            if require_gpu:
+                spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback \
+                    .assertContains(df._jdf, 'GpuVariantGet')
+            return df.collect()
+
+        # try_variant_get raises Spark's error for malformed bytes; the GPU hands the batch to
+        # the CPU bridge, which raises the same error.
+        assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
+        assert_spark_exception(
+            lambda: with_gpu_session(lambda spark: do_it(spark, require_gpu=True), conf=conf),
+            error)
