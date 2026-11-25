@@ -367,21 +367,22 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .internal()
       .integerConf
       .checkValue(_ > 0, "The maximum number of paths per call must be positive.")
-      .createWithDefault(16)
+      .createWithDefault(128)
 
-  // The default bounds what combining adds on top of a single extraction to a quarter of the
-  // default 1 GiB target batch. At 13 bytes per extra path and row, it still allows 16 paths of
-  // scalar leaves per call up to about 1.4 million rows, and 3 at 8 million rows.
+  // By default the budget is the target batch size, so it scales with the batches it serves. At
+  // 13 bytes per extra path and row, the default 1 GiB allows 128 paths of scalar leaves per
+  // call up to about 650,000 rows, 64 up to 1.3 million rows and 20 at 4 million rows.
   val VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL =
     conf("spark.rapids.sql.variant.multiField.maxExtraBytesPerCall")
       .doc("The estimated device memory that one multi-path extraction for combined " +
         "try_variant_get expressions may use beyond what extracting a single path needs. " +
         "The estimate counts 13 bytes per row for each further path, plus the Variant value " +
-        "bytes again for each level of nesting among the call's paths.")
+        "bytes again for each level of nesting among the call's paths. Defaults to the target " +
+        "batch size, spark.rapids.sql.batchSizeBytes.")
       .internal()
       .bytesConf(ByteUnit.BYTE)
       .checkValue(_ >= 0, "The maximum extra bytes per call must not be negative.")
-      .createWithDefault(256L * 1024 * 1024)
+      .createOptional
 
   val ENABLE_RLIKE_REGEX_REWRITE = conf("spark.rapids.sql.rLikeRegexRewrite.enabled")
       .doc("Enable the optimization to rewrite rlike regex to contains in some cases.")

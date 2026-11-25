@@ -1262,6 +1262,59 @@ def test_parquet_variant_combined_fields_chunked(spark_tmp_path, combined, max_p
         conf=conf)
 
 
+def _write_wide_variant_parquet(spark, path):
+    # Three objects of twelve fields each: bigint, string and double values in turn, each
+    # missing in some rows and a JSON null in others. Doubles are written in exponent form so
+    # that parse_json stores them as doubles rather than decimals.
+    def literal(row, g, f):
+        v = row * (g * 12 + f + 1)
+        return [str(v), '"s{}"'.format(v), '{:.6e}'.format(v / 4.0)][f % 3]
+
+    def row_json(row):
+        groups = []
+        for g in range(3):
+            fields = ['"f{}":{}'.format(f, 'null' if row % (7 + g) == 0 else literal(row, g, f))
+                      for f in range(12) if row % (5 + f) != 0]
+            groups.append('"g{}":{{{}}}'.format(g, ','.join(fields)))
+        return '{' + ','.join(groups) + '}'
+
+    rows = [(i, row_json(i)) for i in range(2048)]
+    spark.createDataFrame(rows, 'id long, json string').repartition(2) \
+        .selectExpr('id', 'parse_json(json) AS v').write.mode('overwrite').parquet(path)
+
+
+def _wide_field(g, f):
+    # $.g2.f1 holds strings read as int, which needs the CPU for that field alone.
+    target = 'int' if (g, f) == (2, 1) else ['bigint', 'string', 'double'][f % 3]
+    return "try_variant_get(v, '$.g{0}.f{1}', '{2}') AS g{0}f{1}".format(g, f, target)
+
+
+# Listed field by field across the objects, so ordering the paths groups the siblings of each
+# object.
+_wide_fields = [_wide_field(g, f) for f in range(12) for g in range(3)]
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('chunking', [
+    pytest.param({}, id='default'),
+    pytest.param({'spark.rapids.sql.variant.multiField.maxPathsPerCall': '5'}, id='paths-5'),
+    pytest.param({'spark.rapids.sql.variant.multiField.maxExtraBytesPerCall': '40000'},
+                 id='bytes-40k'),
+    pytest.param({'spark.rapids.sql.batchSizeBytes': '40000'}, id='batch-40k'),
+])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_parquet_variant_combined_wide_fields(spark_tmp_path, combined, chunking):
+    data_path = spark_tmp_path + '/VARIANT_COMBINED_WIDE_PARQUET'
+    _with_cpu_variant_session(lambda spark: _write_wide_variant_parquet(spark, data_path))
+
+    conf = _combined_conf(combined)
+    conf.update(chunking)
+    assert_gpu_and_cpu_are_equal_collect(
+        lambda spark: spark.read.parquet(data_path).selectExpr('id', *_wide_fields).orderBy('id'),
+        conf=conf)
+
+
 @incompat
 @pytest.mark.parametrize('combined', _combined_params)
 @pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
