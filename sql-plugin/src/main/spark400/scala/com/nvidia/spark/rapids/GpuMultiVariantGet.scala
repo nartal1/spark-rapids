@@ -86,7 +86,7 @@ class VariantGetCombiner(private val exp: GpuVariantGet) extends GpuExpressionCo
     val conf = SQLConf.get
     GpuMultiVariantGet(exp.child, fields)(
       RapidsConf.VARIANT_MULTI_FIELD_MAX_PATHS_PER_CALL.get(conf),
-      RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.get(conf))
+      GpuMultiVariantGet.maxExtraBytesPerCall(conf))
   }
 
   override def getReplacementExpression(e: Expression): Option[Expression] = {
@@ -103,8 +103,8 @@ class VariantGetCombiner(private val exp: GpuVariantGet) extends GpuExpressionCo
  * fields of the batch, while the rest stay on the GPU.
  */
 case class GpuMultiVariantGet(child: Expression, fields: Seq[VariantFieldSpec])(
-    maxPathsPerCall: Int,
-    maxExtraBytesPerCall: Long)
+    private[rapids] val maxPathsPerCall: Int,
+    private[rapids] val maxExtraBytesPerCall: Long)
   extends GpuUnaryExpression
   with Retryable
   with GpuMetricsInjectable
@@ -173,6 +173,11 @@ object GpuMultiVariantGet {
   private[rapids] val MaxCachedBridges = 16
 
   def fieldName(slot: Int): String = s"_mvg_$slot"
+
+  /** The configured budget, or by default the target batch size. */
+  def maxExtraBytesPerCall(conf: SQLConf): Long =
+    RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.get(conf)
+      .getOrElse(RapidsConf.GPU_BATCH_SIZE_BYTES.get(conf))
 }
 
 /**
@@ -249,6 +254,15 @@ private[rapids] object GpuVariantMultiExtraction {
     path.length > prefix.length && path.startsWith(prefix) &&
       (path.charAt(prefix.length) == '.' || path.charAt(prefix.length) == '[')
 
+  private val stepOrdering: Ordering[Seq[String]] = Ordering.Implicits.seqOrdering
+
+  /**
+   * Distinct paths ordered step by step, so that the paths under one parent are adjacent and
+   * share a call where the calls have to be split.
+   */
+  def orderPaths(paths: Seq[String]): Seq[String] =
+    paths.sortBy(p => GpuVariantGet.supportedPathSteps(p).getOrElse(Seq(p)))(stepOrdering)
+
   /**
    * Splits distinct paths, in order, into native calls. A call is bounded by the memory it needs
    * beyond what extracting one path needs anyway: 13 bytes per row for each further path, plus
@@ -263,24 +277,33 @@ private[rapids] object GpuVariantMultiExtraction {
       valueBytes: Long,
       maxPathsPerCall: Int,
       maxExtraBytesPerCall: Long): Seq[Seq[String]] = {
-    def extraBytes(call: Seq[String]): Long = {
-      val nesting = call.map(p => call.count(isPrefix(_, p))).max
-      BytesPerPathRow * rows * (call.length - 1) + valueBytes * nesting
-    }
     val calls = mutable.ArrayBuffer[Seq[String]]()
-    var current = Vector.empty[String]
+    val current = mutable.ArrayBuffer.empty[String]
+    // For each path of the current call, how many of the call's other paths are its prefixes.
+    val depths = mutable.ArrayBuffer.empty[Int]
+    var nesting = 0
     paths.foreach { path =>
-      val next = current :+ path
+      val depth = current.count(isPrefix(_, path))
+      val under = current.indices.filter(i => isPrefix(path, current(i)))
+      val nextNesting = (depth +: under.map(depths(_) + 1)).max.max(nesting)
+      val extraBytes = BytesPerPathRow * rows * current.length + valueBytes * nextNesting
       if (current.nonEmpty &&
-          (next.length > maxPathsPerCall || extraBytes(next) > maxExtraBytesPerCall)) {
-        calls += current
-        current = Vector(path)
+          (current.length >= maxPathsPerCall || extraBytes > maxExtraBytesPerCall)) {
+        calls += current.toList
+        current.clear()
+        depths.clear()
+        current += path
+        depths += 0
+        nesting = 0
       } else {
-        current = next
+        under.foreach(i => depths(i) += 1)
+        current += path
+        depths += depth
+        nesting = nextNesting
       }
     }
     if (current.nonEmpty) {
-      calls += current
+      calls += current.toList
     }
     calls.toSeq
   }
@@ -289,8 +312,8 @@ private[rapids] object GpuVariantMultiExtraction {
    * Returns a STRUCT column with one child per field, in field order, each equal to what that
    * field's own `GpuVariantGet` returns.
    *
-   * Every distinct path is extracted once, in calls planned by `planCalls`, and decoded for each
-   * field that requests it. A field
+   * Every distinct path is extracted once, in calls planned by `planCalls` over the paths in
+   * `orderPaths` order, and decoded for each field that requests it. A field
    * whose decoder declines the batch is not covered. The uncovered fields are passed to `cpuEval`
    * in field order, once, after every extraction has been released; it returns a STRUCT column
    * with one child per uncovered field, in that order. An input layout that cuDF cannot view
@@ -311,7 +334,7 @@ private[rapids] object GpuVariantMultiExtraction {
         fields.zipWithIndex.foreach { case ((path, _), i) =>
           slotsByPath.getOrElseUpdate(path, mutable.ArrayBuffer.empty[Int]) += i
         }
-        val calls = planCalls(slotsByPath.keys.toSeq, rows,
+        val calls = planCalls(orderPaths(slotsByPath.keys.toSeq), rows,
           GpuVariantExtraction.valueBytes(variantStruct), maxPathsPerCall, maxExtraBytesPerCall)
         GpuVariantExtraction.withRawExtractionCalls(variantStruct, calls) { extraction =>
           slotsByPath(extraction.path).foreach { i =>
