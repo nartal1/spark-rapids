@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeS
   BoundReference, Expression, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.{GpuAnd, GpuGetStructField, GpuOr}
+import org.apache.spark.sql.rapids.{GpuAnd, GpuOr}
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuEquivalentExpressions
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, Decimal, DecimalType,
   DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType,
@@ -504,6 +504,78 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(processing.value > 0 && waiting.value > 0)
   }
 
+  // A STRING column with no characters has no data buffer.
+  private def dataAddress(column: ColumnView): Long =
+    Option(column.getData).map(_.getAddress).getOrElse(0L)
+
+  test("each field is handed to its consumer without a copy") {
+    val expression = multi(fields)
+    val structRef = GpuBoundReference(0, expression.dataType, nullable = false)(
+      NamedExpression.newExprId, "s")
+    withBatch(rows) { batch =>
+      val struct = expression.columnarEval(batch)
+      val consumed = withResource(struct) { _ =>
+        assert(GpuVariantStructColumns.isShared(struct.getBase))
+        withResource(new ColumnarBatch(Array(struct.incRefCount()), rows.length)) { structs =>
+          fields.indices.map { i =>
+            val field = GpuMultiVariantGetField(structRef, i).columnarEval(structs)
+            withResource(struct.getBase.getChildColumnView(i)) { child =>
+              assert(dataAddress(field.getBase) == dataAddress(child), fields(i))
+              assert(field.getBase.getNullCount == child.getNullCount, fields(i))
+            }
+            // Held by the struct and by the consumer.
+            assert(field.getBase.getRefCount == 2, fields(i))
+            field
+          }
+        }
+      }
+      // The struct is closed, and each field now has only its consumer.
+      withResource(consumed) { _ =>
+        consumed.zip(fields).foreach { case (field, f) =>
+          withClue(f) {
+            assert(field.getBase.getRefCount == 1)
+            assert(field.dataType == f.dataType)
+            assert(hostValues(field.getBase, f.dataType) == sparkValues(rows, f))
+          }
+        }
+      }
+    }
+  }
+
+  test("a struct that combining did not build is copied from") {
+    val values = Seq[java.lang.Long](1L, null, 3L)
+    withResource(ColumnVector.fromBoxedLongs(values: _*)) { child =>
+      withResource(ColumnVector.makeStruct(3, child)) { struct =>
+        assert(!GpuVariantStructColumns.isShared(struct))
+        withResource(GpuVariantStructColumns.field(struct, 0)) { field =>
+          withResource(struct.getChildColumnView(0)) { view =>
+            assert(dataAddress(field) != dataAddress(view))
+          }
+          assert(hostValues(field, LongType) == Seq(1L, null, 3L))
+        }
+      }
+    }
+  }
+
+  test("the children of a combined struct are released with it") {
+    val children = Array(ColumnVector.fromBoxedInts(Integer.valueOf(1), null),
+      ColumnVector.fromStrings("a", null))
+    val struct = GpuVariantStructColumns.make(2, children.map(_.incRefCount()))
+    val borrowed = withResource(struct) { _ =>
+      assert(struct.getNullCount == 0)
+      assert(struct.getNumChildren == 2)
+      children.foreach(c => assert(c.getRefCount == 2))
+      GpuVariantStructColumns.field(struct, 1)
+    }
+    children.foreach(_.close())
+    assert(children(0).getRefCount == 0)
+    withResource(borrowed) { b =>
+      assert(b.getRefCount == 1)
+      assert(hostValues(b, StringType) == Seq("a", null))
+    }
+    assert(children(1).getRefCount == 0)
+  }
+
   // Grouping, through the same entry point the tiered projection uses.
 
   private val v = AttributeReference("v", VariantType)()
@@ -526,7 +598,7 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
   }
 
   private def slotOf(e: Expression): (GpuMultiVariantGet, Int) = e match {
-    case GpuGetStructField(m: GpuMultiVariantGet, ordinal, _) => (m, ordinal)
+    case GpuMultiVariantGetField(m: GpuMultiVariantGet, ordinal) => (m, ordinal)
     case other => fail(s"not combined: $other")
   }
 
@@ -634,6 +706,10 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
         case m: GpuMultiVariantGet => m
       })
       assert(combined.nonEmpty == enabled)
+      val consumers = tiered.exprTiers.flatten.flatMap(_.collect {
+        case f: GpuMultiVariantGetField => f
+      })
+      assert(consumers.length == (if (enabled) fields.length else 0))
       withBatch(rows) { batch =>
         withResource(tiered.project(batch)) { out =>
           fields.indices.map { i =>
