@@ -34,6 +34,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, Literal,
   NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
+import org.apache.spark.sql.rapids.catalyst.expressions.{GpuCombinable, GpuExpressionCombiner}
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DecimalType, DoubleType,
   FloatType, IntegerType, LongType, ShortType, StringType, VariantType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
@@ -98,11 +99,19 @@ case class GpuVariantGet(
     override val dataType: DataType,
     cpuFallback: VariantGet)
   extends GpuUnaryExpression
+  with GpuCombinable
   with Retryable
   with GpuMetricsInjectable {
 
   override def nullable: Boolean = true
+  // A try extraction still raises Spark's error for malformed input, so it must not be combined
+  // with, or evaluated ahead of, the branches of a conditional.
   override def hasSideEffects: Boolean = true
+
+  // Extractions over the same input are evaluated together when the projection is bound. The
+  // same expression can be bound more than once, so each call gets a combiner of its own: the
+  // grouping keeps the first one per input and looks the others up by equality.
+  override def getCombiner(): GpuExpressionCombiner = new VariantGetCombiner(this)
 
   private var bridgeMetrics: Map[String, GpuMetric] = Map.empty
 
@@ -155,6 +164,10 @@ object GpuVariantGet extends Logging {
   // negative one is recomputed on each tagging pass, which costs a few reflective lookups.
   @volatile private var variantCudfAvailable = false
   @volatile private var variantDecimalCudfAvailable = false
+  @volatile private var variantMultiFieldCudfAvailable = false
+
+  // Lets tests force the multi-field probe's answer; None asks cuDF.
+  @volatile private[rapids] var multiFieldCudfAvailableOverride: Option[Boolean] = None
 
   private def loadCudfClass(name: String): Class[_] =
     Class.forName(name, false, getClass.getClassLoader)
@@ -169,6 +182,15 @@ object GpuVariantGet extends Logging {
     val available = GpuVariantExtraction.hasDecimalApis(loadCudfClass)
     variantDecimalCudfAvailable = available
     available
+  }
+
+  /** Whether extractions over the same input can be combined into one multi-path call. */
+  def isVariantMultiFieldCudfAvailable: Boolean = multiFieldCudfAvailableOverride.getOrElse {
+    variantMultiFieldCudfAvailable || {
+      val available = GpuVariantExtraction.hasMultiFieldApis(loadCudfClass)
+      variantMultiFieldCudfAvailable = available
+      available
+    }
   }
 
   /**
