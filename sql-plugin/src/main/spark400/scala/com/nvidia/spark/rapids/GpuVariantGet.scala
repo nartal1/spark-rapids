@@ -169,6 +169,11 @@ object GpuVariantGet extends Logging {
   // Lets tests force the multi-field probe's answer; None asks cuDF.
   @volatile private[rapids] var multiFieldCudfAvailableOverride: Option[Boolean] = None
 
+  @volatile private var variantIntegerDecodeCudfAvailable = false
+
+  // Lets tests force the integer-decode probe's answer; None asks cuDF.
+  @volatile private[rapids] var integerDecodeCudfAvailableOverride: Option[Boolean] = None
+
   private def loadCudfClass(name: String): Class[_] =
     Class.forName(name, false, getClass.getClassLoader)
 
@@ -183,6 +188,20 @@ object GpuVariantGet extends Logging {
     variantDecimalCudfAvailable = available
     available
   }
+
+  /**
+   * Whether cuDF decodes every Variant integer width in one call and counts a batch's statuses
+   * in one pass. Without these, integer targets decode each width separately and coverage counts
+   * one status at a time.
+   */
+  def isVariantIntegerDecodeCudfAvailable: Boolean =
+    integerDecodeCudfAvailableOverride.getOrElse {
+      variantIntegerDecodeCudfAvailable || {
+        val available = GpuVariantExtraction.hasIntegerDecodeApis(loadCudfClass)
+        variantIntegerDecodeCudfAvailable = available
+        available
+      }
+    }
 
   /** Whether extractions over the same input can be combined into one multi-path call. */
   def isVariantMultiFieldCudfAvailable: Boolean = multiFieldCudfAvailableOverride.getOrElse {
@@ -216,6 +235,8 @@ object GpuVariantGet extends Logging {
       case DoubleType => decodeExactType(extraction, DType.FLOAT64, covered)
       case StringType => decodeExactType(extraction, DType.STRING, covered)
       case target: DecimalType => GpuVariantDecimal.decode(extraction, target)
+      case ByteType | ShortType | IntegerType | LongType if isVariantIntegerDecodeCudfAvailable =>
+        decodeAnyWidthInteger(extraction, integerDType(dt))
       case ByteType | ShortType | IntegerType | LongType =>
         val decoded = Seq(DType.INT8, DType.INT16, DType.INT32, DType.INT64).safeMap {
           sourceType => VariantUtils.castVariantValue(extraction.getValue, sourceType)
@@ -248,11 +269,59 @@ object GpuVariantGet extends Logging {
     val status = extraction.getStatus
     // The status reductions and byte checks run only when the null counts leave a question open.
     // When every raw null is a SQL-null parent, no row is missing or malformed at extraction.
-    (undecoded == 0 || undecoded == countStatus(status, VariantOperationStatus.VARIANT_NULL)) &&
+    // With the one-pass count, the statuses are read once however many of them are needed.
+    lazy val counts =
+      if (isVariantIntegerDecodeCudfAvailable) Some(VariantUtils.countVariantStatuses(status))
+      else None
+    def count(s: VariantOperationStatus): Long =
+      counts.map(_(s.getNativeId)).getOrElse(countStatus(status, s))
+    def contains(s: VariantOperationStatus): Boolean =
+      counts.map(_(s.getNativeId) > 0).getOrElse(containsStatus(status, s))
+    (undecoded == 0 || undecoded == count(VariantOperationStatus.VARIANT_NULL)) &&
       (rawNulls == parentNullCount ||
-        (!containsStatus(status, VariantOperationStatus.MALFORMED_VARIANT) &&
+        (!contains(VariantOperationStatus.MALFORMED_VARIANT) &&
           !extraction.hasUnrecognizedPrimitiveStep)) &&
       (parentNullCount == rows || !extraction.failsVariantConstructor())
+  }
+
+  private def integerDType(dt: DataType): DType = dt match {
+    case ByteType => DType.INT8
+    case ShortType => DType.INT16
+    case IntegerType => DType.INT32
+    case LongType => DType.INT64
+    case other =>
+      throw new IllegalArgumentException(s"unsupported integral Variant target type: $other")
+  }
+
+  /**
+   * Decodes an integer target in one cuDF call that accepts every encoded width and returns
+   * NULL, with an OVERFLOW status, for a value that does not fit the target, as Spark's try cast
+   * does. The batch stays on the GPU under the same rules as `isCovered`: when every row under a
+   * non-null parent decoded, only the constructor check remains; otherwise one count of the final
+   * statuses shows whether any row is a type mismatch or malformed, which Spark evaluates on the
+   * CPU, and whether a missing path needs the unrecognized-type check.
+   */
+  private def decodeAnyWidthInteger(
+      extraction: GpuVariantExtraction.Extraction,
+      targetType: DType): Option[ColumnVector] = {
+    withResource(VariantUtils.castVariantIntegerWithStatus(
+        extraction.getValue, targetType, extraction.getStatus)) { decoded =>
+      val value = decoded.getValue
+      val rows = extraction.rowCount
+      val parentNullCount = extraction.parentNullCount
+      val allDecoded = value.getNullCount == parentNullCount
+      val covered =
+        (allDecoded || {
+          val counts = VariantUtils.countVariantStatuses(decoded.getStatus)
+          def count(s: VariantOperationStatus): Long = counts(s.getNativeId)
+          count(VariantOperationStatus.TYPE_MISMATCH) == 0 &&
+            count(VariantOperationStatus.MALFORMED_VARIANT) == 0 &&
+            count(VariantOperationStatus.INVALID_CONVERSION) == 0 &&
+            (count(VariantOperationStatus.MISSING_PATH) == 0 ||
+              !extraction.hasUnrecognizedPrimitiveStep)
+        }) && (parentNullCount == rows || !extraction.failsVariantConstructor())
+      if (covered) Some(value.incRefCount()) else None
+    }
   }
 
   // The status column is non-nullable UINT8. If cuDF changes that, contains fails the query

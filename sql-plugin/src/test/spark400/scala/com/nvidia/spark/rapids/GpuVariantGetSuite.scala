@@ -231,6 +231,77 @@ class GpuVariantGetSuite extends AnyFunSuite {
     }
   }
 
+  private def decodeIntegers(variant: ColumnView, dt: DataType, native: Boolean)
+      : Option[(DType, Seq[Option[Long]])] = {
+    val previous = GpuVariantGet.integerDecodeCudfAvailableOverride
+    GpuVariantGet.integerDecodeCudfAvailableOverride = Some(native)
+    try {
+      GpuVariantExtraction.withRawExtraction(variant, "$.id") { raw =>
+        GpuVariantGet.decodeVariantField(raw, dt).map { result =>
+          withResource(result) { _ =>
+            withResource(result.copyToHost()) { host =>
+              val rows = (0 until host.getRowCount.toInt).map { i =>
+                if (host.isNull(i)) None else Some(host.getType match {
+                  case DType.INT8 => host.getByte(i).toLong
+                  case DType.INT16 => host.getShort(i).toLong
+                  case DType.INT32 => host.getInt(i).toLong
+                  case _ => host.getLong(i)
+                })
+              }
+              (host.getType, rows)
+            }
+          }
+        }
+      }
+    } finally {
+      GpuVariantGet.integerDecodeCudfAvailableOverride = previous
+    }
+  }
+
+  test("the one-call integer decode matches the per-width decode for every target") {
+    // The cuDF on the test classpath has to provide it, or this would compare the old path with
+    // itself.
+    assert(GpuVariantGet.isVariantIntegerDecodeCudfAvailable)
+    val byWidth = Seq(
+      1 -> Seq(-128L, 127L, 0L, -1L),
+      2 -> Seq(-32768L, 32767L, 128L, -129L),
+      4 -> Seq(Int.MinValue.toLong, Int.MaxValue.toLong, 32768L, -70000L),
+      8 -> Seq(Long.MinValue, Long.MaxValue, Int.MaxValue + 1L, -(1L << 40), 5L))
+    val values = byWidth.flatMap { case (width, ns) => ns.map(n => integerObject(n, width)) }
+    val rows = values ++ Seq(variantNull, emptyObject) ++ values.take(3)
+    val nullParents = Set(1, values.length + 2)
+    withVariant(rows) { variant =>
+      withParentNulls(variant, nullParents) { nullable =>
+        Seq(ByteType, ShortType, IntegerType, LongType).foreach { dt =>
+          withClue(dt) {
+            val native = decodeIntegers(nullable, dt, native = true)
+            val perWidth = decodeIntegers(nullable, dt, native = false)
+            assert(native.isDefined)
+            assert(native == perWidth)
+          }
+        }
+      }
+    }
+  }
+
+  test("the one-call integer decode falls back exactly when the per-width decode does") {
+    assert(GpuVariantGet.isVariantIntegerDecodeCudfAvailable)
+    Seq(
+      "type mismatch" -> Seq(integerObject(1, 4), stringId),
+      "malformed" -> Seq(integerObject(1, 8), Array.emptyByteArray),
+      "overflow and Variant null only" -> Seq(integerObject(1L << 40, 8), variantNull),
+      "missing only" -> Seq(emptyObject, integerObject(3, 2))).foreach { case (name, rows) =>
+      withVariant(rows) { variant =>
+        Seq(ByteType, IntegerType, LongType).foreach { dt =>
+          withClue(s"$name $dt") {
+            assert(decodeIntegers(variant, dt, native = true) ==
+              decodeIntegers(variant, dt, native = false))
+          }
+        }
+      }
+    }
+  }
+
   test("a SQL-null parent hides poisoned children without CPU fallback") {
     withVariant(Seq(Array[Byte](0xfc.toByte)), metadata = Array[Byte](0)) { variant =>
       withResource(ColumnVector.fromBoxedInts(null.asInstanceOf[java.lang.Integer])) { mask =>

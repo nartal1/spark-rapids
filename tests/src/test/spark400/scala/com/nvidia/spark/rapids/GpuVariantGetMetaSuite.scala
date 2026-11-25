@@ -52,7 +52,8 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       thread.setContextClassLoader(new ClassLoader(null) {})
       val module = moduleClass.getField("MODULE$").get(null)
       Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
-          "isVariantMultiFieldCudfAvailable").foreach { probe =>
+          "isVariantMultiFieldCudfAvailable", "isVariantIntegerDecodeCudfAvailable").foreach {
+          probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
         }
@@ -164,6 +165,20 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!GpuVariantExtraction.hasMultiFieldApis(_ => throw new NoClassDefFoundError))
     // The cuDF on the test classpath provides it.
     assert(GpuVariantExtraction.hasMultiFieldApis(loadClass))
+  }
+
+  test("the integer decode and status count must be static with their expected shapes") {
+    def integerDecode(utils: Class[_]): Boolean =
+      fixtureApis(utils = utils, check = GpuVariantExtraction.hasIntegerDecodeApis)
+    assert(integerDecode(classOf[IntegerDecodeUtils]))
+    assert(!integerDecode(classOf[Utils]))
+    Seq(classOf[IntegerCastOnlyUtils], classOf[WrongIntegerCastReturnUtils],
+      classOf[WrongStatusCountReturnUtils], classOf[NonStaticStatusCountUtils]).foreach {
+      utils => withClue(utils.getSimpleName) { assert(!integerDecode(utils)) }
+    }
+    assert(!GpuVariantExtraction.hasIntegerDecodeApis(_ => throw new ClassNotFoundException))
+    // The cuDF on the test classpath provides them.
+    assert(GpuVariantExtraction.hasIntegerDecodeApis(loadClass))
   }
 
   test("a missing multi-path API tags nothing off the GPU and combines nothing") {
