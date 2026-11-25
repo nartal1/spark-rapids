@@ -245,11 +245,13 @@ private[rapids] object GpuVariantExtraction {
     /**
      * Returns true when a row could fail Spark's Variant constructor, which runs before Spark
      * reads the path. The constructor rejects metadata that is empty or has a version other than
-     * 1, and a value or metadata longer than `sizeLimit` bytes. cuDF never checks the sizes, and
-     * checks the metadata header only when it resolves an object key, which for a path that
-     * starts with an object key happens for every row with a non-null parent. Rows under a
-     * SQL-null parent are ignored by the header check; the size check may count them, which only
-     * costs a fallback. Both checks depend only on the input, so they run once per batch.
+     * 1, and a value or metadata longer than `sizeLimit` bytes. cuDF with Spark's object lookup
+     * reports such rows as MALFORMED_VARIANT on every path. Earlier cuDF builds never checked the
+     * sizes, and checked the metadata header only when they resolved an object key, which for a
+     * path that starts with an object key happens for every row with a non-null parent, so these
+     * checks remain. Rows under a SQL-null parent are ignored by the header check; the size check
+     * may count them, which only costs a fallback. Both checks depend only on the input, so they
+     * run once per batch.
      */
     def failsVariantConstructor(sizeLimit: Long = SparkVariantSizeLimit): Boolean =
       checks.failsVariantConstructor(path, sizeLimit)

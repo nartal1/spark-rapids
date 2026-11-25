@@ -456,8 +456,8 @@ class GpuVariantGetSuite extends AnyFunSuite {
   }
 
   test("metadata that Spark rejects falls back when the path starts with an array index") {
-    // cuDF validates the metadata only when it resolves an object key, while Spark's Variant
-    // constructor rejects bad metadata before it reads the path.
+    // Spark's Variant constructor rejects bad metadata before it reads the path. cuDF reports
+    // such rows as malformed on every path, and the constructor check rejects them as well.
     val values = Seq(
       "missing" -> (Array[Byte](12, 1), None),
       "decoded" -> (Array[Byte](3, 1, 0, 2, 12, 1), Some(1)),
@@ -474,6 +474,11 @@ class GpuVariantGetSuite extends AnyFunSuite {
             }
             assert(error.getMessage.contains("[MALFORMED_VARIANT]"))
             withVariant(Seq(bytes), metadata, metadataAsString = asString) { variant =>
+              GpuVariantExtraction.withRawExtraction(variant, path) { raw =>
+                withResource(raw.getStatus.copyToHost()) { host =>
+                  assert(host.getByte(0) == VariantOperationStatus.MALFORMED_VARIANT.getNativeId)
+                }
+              }
               assert(decodeOrFallback(variant, IntegerType, path)(_ => ()).isEmpty)
             }
           }
@@ -546,9 +551,10 @@ class GpuVariantGetSuite extends AnyFunSuite {
     }
   }
 
-  test("native Variant-null status must not hide Spark's metadata constructor error") {
+  test("a Variant null under metadata that Spark rejects raises Spark's constructor error") {
     // [null]: array tag, one element, offsets 0/1, then the encoded null payload.
-    // A root null followed by [0] would instead report MISSING_PATH.
+    // A root null followed by [0] would instead report MISSING_PATH. cuDF applies Spark's
+    // constructor checks to every path, so the row is malformed rather than a Variant null.
     val bytes = Array[Byte](3, 1, 0, 1, 0)
     val invalidMetadata = Array[Byte](0)
     val cpu = VariantGet(BoundReference(0, VariantType, nullable = true), Literal("$[0]"),
@@ -560,7 +566,7 @@ class GpuVariantGetSuite extends AnyFunSuite {
       val actual = intercept[Exception] {
         GpuVariantExtraction.withRawExtraction(variant, "$[0]") { raw =>
           withResource(raw.getStatus.copyToHost()) { host =>
-            assert(host.getByte(0) == VariantOperationStatus.VARIANT_NULL.getNativeId)
+            assert(host.getByte(0) == VariantOperationStatus.MALFORMED_VARIANT.getNativeId)
           }
           decode(raw, IntegerType) {
             calls += 1
@@ -802,8 +808,8 @@ class GpuVariantGetSuite extends AnyFunSuite {
 
   test("ASCII keys are found among non-ASCII keys sorted in Spark's UTF-16 order") {
     // Spark sorts object keys by UTF-16 code units, so it writes "id" < U+1F600 < U+FF21, while
-    // UTF-8 byte order puts U+FF21 before U+1F600. ASCII keys sort first in both orders, so
-    // cuDF's byte-order binary search still finds them.
+    // UTF-8 byte order puts U+FF21 before U+1F600. Objects below 32 fields are scanned in slot
+    // order, by Spark and by cuDF, so the key order does not matter here.
     val keys = Seq("\uFF21", "\uD83D\uDE00", "id").map(_.getBytes("UTF-8"))
     val offsets = keys.scanLeft(0)(_ + _.length).map(_.toByte)
     val metadata = Array[Byte](1, 3) ++ offsets ++ keys.flatten
@@ -819,41 +825,120 @@ class GpuVariantGetSuite extends AnyFunSuite {
     }
   }
 
-  test("known gap: unsorted or out-of-range object field ids read as missing paths") {
-    // cuDF binary-searches the field ids, while Spark scans objects with fewer than 32 fields
-    // linearly and probes larger ones in a different order. Spark returns
-    // the value for unsorted ids and rejects an id outside the dictionary; cuDF reports
-    // MISSING_PATH for both. Spark and parse_json never write such objects.
-    val ab = Array[Byte](1, 2, 0, 1, 2, 'a'.toByte, 'b'.toByte)
-    val b = Array[Byte](1, 1, 0, 1, 'b'.toByte)
-    // 40 keys k00..k39, and an object that lists their ids in reverse. From 32 fields Spark also
-    // binary-searches, but probes differently, so it still finds k20.
-    val keys40 = (0 until 40).map(i => f"k$i%02d".getBytes("UTF-8"))
-    val metadata40 = Array[Byte](1, 40) ++ (0 to 40).map(i => (3 * i).toByte) ++ keys40.flatten
-    val reversed40 = Array[Byte](2, 40) ++ (39 to 0 by -1).map(_.toByte) ++
-      (0 to 40).map(i => (2 * i).toByte) ++ Seq.fill(40)(Seq[Byte](12, 1)).flatten
-    Seq(
-      ("40 unsorted ids", metadata40, reversed40, "$.k20", true),
-      ("unsorted ids", ab, Array[Byte](2, 2, 1, 0, 0, 2, 4, 12, 1, 12, 2), "$.b", true),
-      ("id outside the dictionary", b, Array[Byte](2, 2, 5, 0, 0, 2, 4, 12, 1, 12, 2), "$.c",
-        false)).foreach { case (name, metadata, bytes, path, sparkReturnsValue) =>
-      withClue(name) {
-        val cpu = VariantGet(BoundReference(0, VariantType, nullable = true), Literal(path),
-          IntegerType, failOnError = false, timeZoneId = Some("UTC"))
-        val spark = scala.util.Try(cpu.eval(InternalRow(new VariantVal(bytes, metadata))))
-        assert(spark.isSuccess == sparkReturnsValue)
-        if (sparkReturnsValue) assert(spark.get == 1)
-        withVariant(Seq(bytes), metadata) { variant =>
-          GpuVariantExtraction.withRawExtraction(variant, path) { raw =>
-            withResource(raw.getStatus.copyToHost()) { host =>
-              assert(host.getByte(0) == VariantOperationStatus.MISSING_PATH.getNativeId)
-            }
-            withResource(decode(raw, IntegerType)(noFallback)) {
-              result => assert(result.getNullCount == 1)
-            }
-          }
+  // The probe layouts of NVIDIA/cudf#25454: an object with two INT8 fields, 7 and
+  // 8, with the given field ids, over the dictionary "id" (encodedMetadata) or "aa", "id".
+  private val aaIdMetadata =
+    Array[Byte](1, 2, 0, 2, 4, 'a'.toByte, 'a'.toByte, 'i'.toByte, 'd'.toByte)
+
+  private def twoFieldObject(firstId: Int, secondId: Int): Array[Byte] =
+    Array[Byte](2, 2, firstId.toByte, secondId.toByte, 0, 2, 4, 12, 7, 12, 8)
+
+  // 40 keys k00..k39, and an object of 40 fields with the given ids whose slot i holds INT8 i.
+  private val k40Metadata = {
+    val keys = (0 until 40).map(i => f"k$i%02d".getBytes("UTF-8"))
+    Array[Byte](1, 40) ++ (0 to 40).map(i => (3 * i).toByte) ++ keys.flatten
+  }
+
+  private def k40Object(ids: Seq[Int]): Array[Byte] =
+    Array[Byte](2, 40) ++ ids.map(_.toByte) ++ (0 to 40).map(i => (2 * i).toByte) ++
+      (0 until 40).flatMap(i => Seq[Byte](12, i.toByte))
+
+  /** Spark's result for one row, or the condition of the error it raises. */
+  private def sparkResult(
+      bytes: Array[Byte],
+      metadata: Array[Byte],
+      path: String,
+      dt: DataType): Either[String, Any] = {
+    val cpu = VariantGet(BoundReference(0, VariantType, nullable = true), Literal(path), dt,
+      failOnError = false, timeZoneId = Some("UTC"))
+    try {
+      Right(cpu.eval(InternalRow(new VariantVal(bytes, metadata))))
+    } catch {
+      case e: SparkThrowable => Left(e.getCondition)
+    }
+  }
+
+  /**
+   * Checks the extraction status and the GPU decision for rows of one object: `expected` is the
+   * value every row decodes to on the GPU (null for a missing path), or None when the object is
+   * malformed for this path, so that both extractions fall back and the CPU raises Spark's
+   * error. Off Databricks, also checks that this is Spark's result.
+   */
+  private def assertObjectLookup(
+      metadata: Array[Byte],
+      bytes: Array[Byte],
+      path: String,
+      dt: DataType,
+      expected: Option[Any]): Unit = {
+    if (!ShimLoader.getShimVersion.isInstanceOf[DatabricksShimVersion]) {
+      // A vendor runtime may look fields up in another order.
+      assert(sparkResult(bytes, metadata, path, dt) ==
+        expected.map(Right(_)).getOrElse(Left("MALFORMED_VARIANT")))
+    }
+    val status = expected match {
+      case None => VariantOperationStatus.MALFORMED_VARIANT
+      case Some(null) => VariantOperationStatus.MISSING_PATH
+      case Some(_) => VariantOperationStatus.SUCCESS
+    }
+    withVariant(Seq(bytes, bytes), metadata) { variant =>
+      GpuVariantExtraction.withRawExtraction(variant, path) { raw =>
+        withResource(raw.getStatus.copyToHost()) { host =>
+          (0 until 2).foreach(i => assert(host.getByte(i) == status.getNativeId))
         }
       }
+      GpuVariantGet.typedTarget(path, dt).foreach { target =>
+        GpuVariantExtraction.withTypedExtraction(variant, target,
+            GpuVariantGet.UnrecognizedPrimitiveTypeMask) { typed =>
+          assert(typed.statusCounts(status.getNativeId) == 2)
+        }
+      }
+      // Runs the raw and the fused extraction and checks that they agree.
+      val gpu = decodeOrFallback(variant, dt, path) { host =>
+        assert(hostRows(host) == Seq.fill(2)(expected.get))
+      }
+      assert(gpu.isDefined == expected.isDefined)
+    }
+  }
+
+  test("objects below 32 fields are scanned as Spark scans them") {
+    // Spark reads each slot's key from the dictionary in slot order, failing on an id outside
+    // it, and takes the first match. So an invalid id read before the match, or anywhere when
+    // the key is absent, is malformed, an id after the match is not read, and unsorted ids find
+    // their key. cuDF does the same; a malformed row goes to the CPU, which raises the error.
+    Seq(
+      ("original_invalid_id_missing", encodedMetadata, twoFieldObject(127, 0), "$.z",
+        LongType, None),
+      ("invalid_id_missing", aaIdMetadata, twoFieldObject(127, 1), "$.z", LongType, None),
+      ("unsorted_present", aaIdMetadata, twoFieldObject(1, 0), "$.id", LongType, Some(7L)),
+      ("all_native_success_invalid_id", aaIdMetadata, twoFieldObject(127, 1), "$.id",
+        IntegerType, None),
+      ("invalid id after the match", aaIdMetadata, twoFieldObject(0, 127), "$.aa", LongType,
+        Some(7L)),
+      ("unsorted missing", aaIdMetadata, twoFieldObject(1, 0), "$.z", LongType, Some(null)),
+      ("wellformed_missing", aaIdMetadata, twoFieldObject(0, 1), "$.z", LongType, Some(null)),
+      ("wellformed_present", aaIdMetadata, twoFieldObject(0, 1), "$.id", LongType, Some(8L)),
+      ("unsorted ids, second key", aaIdMetadata, twoFieldObject(1, 0), "$.aa", IntegerType,
+        Some(8)),
+      ("id outside the dictionary, key absent", encodedMetadata, twoFieldObject(5, 0), "$.c",
+        IntegerType, None)
+    ).foreach { case (name, metadata, bytes, path, dt, expected) =>
+      withClue(name)(assertObjectLookup(metadata, bytes, path, dt, expected))
+    }
+  }
+
+  test("objects from 32 fields are binary-searched as Spark searches them") {
+    // Spark probes slot (low + high) >>> 1 and reads only the probed slots' ids. Among sorted
+    // ids k20 is found through slots 19, 29, 24, 21 and 20; among reversed ids k20 is in slot 19,
+    // the first probe, and k05 is in slot 34, which the search never probes.
+    val sorted = 0 until 40
+    Seq(
+      ("sorted", sorted, "$.k20", Some(20L)),
+      ("reversed", sorted.reverse, "$.k20", Some(19L)),
+      ("reversed, key not probed", sorted.reverse, "$.k05", Some(null)),
+      ("invalid id in a slot not probed", 99 +: sorted.tail, "$.k20", Some(20L)),
+      ("invalid id in a probed slot", sorted.updated(29, 99), "$.k20", None)
+    ).foreach { case (name, ids, path, expected) =>
+      withClue(name)(assertObjectLookup(k40Metadata, k40Object(ids), path, LongType, expected))
     }
   }
 

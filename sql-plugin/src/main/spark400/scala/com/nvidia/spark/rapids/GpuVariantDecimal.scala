@@ -58,10 +58,11 @@ private[rapids] object GpuVariantDecimal {
     val nativeType = DType.create(DType.DTypeEnum.DECIMAL128, -guardScale)
     withResource(VariantUtils.castVariantValueWithStatus(
         extraction.getValue, nativeType, extraction.getStatus)) { decoded =>
-      // Unlike the other targets, every row with a non-null parent must decode. A missing path
-      // or an encoded Variant null falls back, so that an object with unsorted or out-of-range
-      // field ids raises Spark's error instead of returning NULL. The shared coverage check
-      // then adds the Variant constructor check.
+      // Unlike the other targets, every row with a non-null parent must decode: a missing path
+      // or an encoded Variant null falls back. This guarded against object field ids that cuDF
+      // used to look up differently from Spark (NVIDIA/cudf#25454); cuDF now looks them
+      // up as Spark does, so the rule only keeps decimals conservative. The shared coverage
+      // check then adds the Variant constructor check.
       if (decoded.getValue.getNullCount != extraction.parentNullCount ||
           !GpuVariantGet.isCovered(extraction, decoded.getValue) ||
           !isValidDecimal(extraction, decoded.getValue, intermediate)) {
