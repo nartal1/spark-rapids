@@ -20,19 +20,21 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids
 
+import java.util.Optional
+
 import scala.collection.immutable.BitSet
 import scala.collection.mutable
 
-import ai.rapids.cudf.{ColumnVector, ColumnView}
+import ai.rapids.cudf.{ColumnVector, ColumnView, DType}
 import com.nvidia.spark.Retryable
 import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, Expression, Literal,
   NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.rapids.GpuGetStructField
 import org.apache.spark.sql.rapids.catalyst.expressions.{GpuExpressionCombiner,
   GpuExpressionEquals}
 import org.apache.spark.sql.types.{DataType, StructField, StructType}
@@ -42,7 +44,8 @@ case class VariantFieldSpec(path: String, dataType: DataType, cpuFallback: Varia
 
 /**
  * Groups `GpuVariantGet`s over semantically equal inputs. Each distinct extraction gets a dense
- * slot in one shared `GpuMultiVariantGet`, and is replaced by a `GpuGetStructField` of its slot.
+ * slot in one shared `GpuMultiVariantGet`, and is replaced by a `GpuMultiVariantGetField` of its
+ * slot.
  * Without the multi-path cuDF API no two combiners are equal, so nothing is combined.
  */
 class VariantGetCombiner(private val exp: GpuVariantGet) extends GpuExpressionCombiner {
@@ -88,7 +91,7 @@ class VariantGetCombiner(private val exp: GpuVariantGet) extends GpuExpressionCo
 
   override def getReplacementExpression(e: Expression): Option[Expression] = {
     toCombine.get(GpuExpressionEquals(e)).map { slot =>
-      GpuGetStructField(multiGet, slot, Some(GpuMultiVariantGet.fieldName(slot)))
+      GpuMultiVariantGetField(multiGet, slot)
     }
   }
 }
@@ -170,6 +173,67 @@ object GpuMultiVariantGet {
   private[rapids] val MaxCachedBridges = 16
 
   def fieldName(slot: Int): String = s"_mvg_$slot"
+}
+
+/**
+ * One field of a `GpuMultiVariantGet`'s struct. The field is shared with the struct rather than
+ * copied, so the extraction's output is not copied on its way to the consumers.
+ */
+case class GpuMultiVariantGetField(child: Expression, ordinal: Int) extends GpuUnaryExpression {
+  private def field: StructField = child.dataType.asInstanceOf[StructType](ordinal)
+
+  override def dataType: DataType = field.dataType
+  override def nullable: Boolean = true
+  override def toString: String = s"$child.${field.name}"
+  override def sql: String = s"${child.sql}.${field.name}"
+
+  override protected def doColumnar(input: GpuColumnVector): ColumnVector =
+    GpuVariantStructColumns.field(input.getBase, ordinal)
+}
+
+/**
+ * STRUCT columns over children they own, which is how combined extractions hand their fields to
+ * their consumers without copying them. `ColumnVector.makeStruct` deep copies every child, and a
+ * copy of a nullable child also counts its nulls on the device, with a synchronizing readback.
+ */
+private[rapids] object GpuVariantStructColumns {
+  // Closes the children when the struct's last reference is closed. The struct's view holds
+  // copies of the children's views, which stay valid until then.
+  private final class OwnedChildren(children: Array[ColumnVector])
+      extends ColumnVector.EventHandler {
+    def child(i: Int): ColumnVector = children(i)
+
+    override def onClosed(cv: ColumnVector, refCount: Int): Unit = {
+      if (refCount == 0) {
+        children.safeClose()
+      }
+    }
+  }
+
+  /**
+   * A non-null STRUCT column of `rows` rows over `children`, which must all have `rows` rows.
+   * Takes ownership of the children, also when it fails.
+   */
+  def make(rows: Long, children: Array[ColumnVector]): ColumnVector = {
+    closeOnExcept(children) { _ =>
+      val struct = new ColumnVector(DType.STRUCT, rows, Optional.of[java.lang.Long](0L),
+        null, null, null, null, children.map(_.getNativeView))
+      struct.setEventHandler(new OwnedChildren(children))
+      struct
+    }
+  }
+
+  /**
+   * Child `i` of `struct` as an owning column: the child itself when `make` built the struct,
+   * otherwise a copy.
+   */
+  def field(struct: ColumnVector, i: Int): ColumnVector = struct.getEventHandler match {
+    case owned: OwnedChildren => owned.child(i).incRefCount()
+    case _ => withResource(struct.getChildColumnView(i))(_.copyToColumnVector())
+  }
+
+  private[rapids] def isShared(struct: ColumnVector): Boolean =
+    struct.getEventHandler.isInstanceOf[OwnedChildren]
 }
 
 /**
@@ -258,17 +322,13 @@ private[rapids] object GpuVariantMultiExtraction {
       val uncovered = fields.indices.filter(decoded(_) == null)
       val cpu = if (uncovered.isEmpty) None else Some(cpuEval(uncovered))
       withResource(cpu) { _ =>
-        val cpuChildren = cpu.toSeq.flatMap { struct =>
-          closeOnExcept(new mutable.ArrayBuffer[ColumnView]()) { views =>
-            uncovered.indices.foreach(i => views += struct.getChildColumnView(i))
-            views.toSeq
+        NvtxRegistry.VARIANT_ASSEMBLE {
+          cpu.foreach { struct =>
+            uncovered.zipWithIndex.foreach { case (slot, i) =>
+              decoded(slot) = GpuVariantStructColumns.field(struct, i)
+            }
           }
-        }
-        withResource(cpuChildren) { _ =>
-          val columns = fields.indices.map { i =>
-            Option[ColumnView](decoded(i)).getOrElse(cpuChildren(uncovered.indexOf(i)))
-          }
-          NvtxRegistry.VARIANT_ASSEMBLE(ColumnVector.makeStruct(rows, columns: _*))
+          GpuVariantStructColumns.make(rows, decoded.map(_.incRefCount()))
         }
       }
     }
