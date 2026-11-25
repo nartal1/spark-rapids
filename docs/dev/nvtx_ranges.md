@@ -34,7 +34,7 @@ project tier|Executing tiered projection operation
 agg post-process|Post-processing step for aggregation, including casting and struct decomposition
 first stream batch|Processing first stream batch
 agg repartition|Repartitioning data for aggregation
-variant decode|Decoding one extracted Variant field to its target type, including its coverage check
+variant decode|Decoding one extracted Variant field to its target type, or checking one that the extraction decoded, including its coverage check
 variant assemble|Assembling combined Variant fields into the struct that carries them
 DoubleBatchedWindow_PRE|Pre-processing for double-batched window operation
 GpuGenerate project split|Splitting projection in generate operation
@@ -71,7 +71,7 @@ GpuCoalesceBatches: collect|GPU combining of small batches post-kernel processin
 Round robin partition|Partitioning data using round-robin strategy
 write python batch|Writing Python batch
 Sub-join part|Hash partitioning for sub-join operation
-variant extract|Extracting the raw values of one or more Variant paths in one cuDF call
+variant extract|Extracting one or more Variant paths in one cuDF call, as raw values or decoded to their target types
 get map|Getting join map
 GpuPartitioner|GPU partitioner operation
 existence join batch|Processing batch for existence join
