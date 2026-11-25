@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+
 import pytest
 
 from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
@@ -1576,3 +1578,102 @@ def test_variant_combined_keeps_and_or_right_side_lazy(combined, use_filter):
         conf={'spark.sql.adaptive.enabled': 'false',
               'spark.sql.constraintPropagation.enabled': 'false',
               _combined_variant_get_key: str(combined).lower()})
+
+
+# An array holding one element, under metadata that is too short to be valid. Spark raises
+# MALFORMED_VARIANT when an extraction reads it.
+_malformed_variant_bytes = (b'\x03\x01\x00\x01\x00', b'\x00')
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@ignore_order(local=True)
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('target', ['string', 'bigint'])
+@pytest.mark.parametrize('layout', ['heads', 'mixed', 'null'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_coalesce_skips_unused_later_extraction(combined, target, layout):
+    # Spark evaluates a later COALESCE child only on the rows that every earlier child leaves
+    # null, so a malformed Variant that no such row reads never raises.
+    from pyspark.sql.types import VariantVal
+
+    invalid = VariantVal(*_malformed_variant_bytes)
+    first, second, fallback = (('head', 'second', 'fallback') if target == 'string'
+                               else (1, 2, 3))
+    valid = VariantVal.parseJson(json.dumps([fallback]))
+    rows = {
+        'heads': [(i, first, None, invalid) for i in range(64)] + [(64, None, second, invalid)],
+        'mixed': [(0, first, None, invalid), (1, None, second, invalid),
+                  (2, None, None, valid), (3, None, None, None), (4, first, second, valid)],
+        'null': [(0, None, None, valid), (1, None, None, None)],
+    }[layout]
+
+    def do_it(spark):
+        df = spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
+                                   f'id int, first {target}, second {target}, v variant')
+        return df.selectExpr(
+            'id', f"coalesce(first, second, try_variant_get(v, '$[0]', '{target}')) AS value")
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuCoalesce,GpuVariantGet',
+        conf={'spark.sql.adaptive.enabled': 'false',
+              _combined_variant_get_key: str(combined).lower()})
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_coalesce_needed_malformed_extraction_raises(combined):
+    from pyspark.sql.types import VariantVal
+
+    rows = [('head', VariantVal(*_malformed_variant_bytes)),
+            (None, VariantVal.parseJson('["x"]')),
+            (None, VariantVal(*_malformed_variant_bytes))]
+
+    def do_it(spark):
+        return spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
+                                     'head string, v variant').selectExpr(
+            "coalesce(head, try_variant_get(v, '$[0]', 'string')) AS value").collect()
+
+    conf = {'spark.sql.adaptive.enabled': 'false',
+            'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            _combined_variant_get_key: str(combined).lower()}
+    assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), 'MALFORMED_VARIANT')
+    assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), 'MALFORMED_VARIANT')
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@ignore_order(local=True)
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('fail', [False, True], ids=['unused', 'needed'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_coalesce_later_children_see_only_open_rows(combined, fail):
+    # Row 1's $.b.x and $.b.y are rejected by Spark, but its head is set, so neither is read.
+    # Row 2's head is null, so Spark reads $.b.x and raises. Row 0 falls through every child.
+    rows = _and_or_variant_rows()
+    if not fail:
+        rows = rows[:2]
+    a = "try_variant_get(v, '$.a', 'int')"
+
+    def do_it(spark):
+        return spark.createDataFrame(spark.sparkContext.parallelize(rows, 1),
+                                     'id int, v variant').selectExpr(
+            'id',
+            f"coalesce(CASE WHEN {a} < 0 THEN {a} END, try_variant_get(v, '$.b.x', 'int'), "
+            "try_variant_get(v, '$.b.y', 'int'), -7) AS value",
+            f"{a} AS a", "try_variant_get(v, '$.a', 'string') AS a_string")
+
+    conf = {'spark.sql.adaptive.enabled': 'false',
+            'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            _combined_variant_get_key: str(combined).lower()}
+    if fail:
+        error = 'UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT'
+        assert_spark_exception(lambda: with_cpu_session(lambda s: do_it(s).collect(), conf=conf),
+                               error)
+        assert_spark_exception(lambda: with_gpu_session(lambda s: do_it(s).collect(), conf=conf),
+                               error)
+    else:
+        assert_cpu_and_gpu_are_equal_collect_with_capture(
+            do_it, exist_classes='GpuCoalesce,GpuVariantGet', conf=conf)

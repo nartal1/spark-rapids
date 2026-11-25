@@ -204,6 +204,24 @@ def test_coalesce_foldable_non_literal():
             exist_classes='GpuCoalesce',
             conf=conf)
 
+@allow_non_gpu('RDDScanExec')
+@pytest.mark.parametrize('layout', ['heads', 'mixed', 'null'])
+def test_coalesce_later_child_only_sees_open_rows(layout):
+    # Under ANSI an invalid string fails the cast, so the cast must only see the rows that
+    # every earlier child leaves null, as on the CPU.
+    rows = {
+        'heads': [(1, None, 'bad'), (None, 2, 'also-bad'), (3, 4, None)],
+        'mixed': [(1, None, 'bad'), (None, 2, 'bad'), (None, None, '7'), (None, None, None),
+                  (5, None, '8')],
+        'null': [(None, None, '7'), (None, None, None)],
+    }[layout]
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+            lambda spark: spark.createDataFrame(
+                spark.sparkContext.parallelize(rows, 1), 'a INT, b INT, c STRING').selectExpr(
+                    'coalesce(a, b, cast(c AS INT)) AS value'),
+            exist_classes='GpuCoalesce',
+            conf={'spark.sql.ansi.enabled': 'true', 'spark.sql.adaptive.enabled': 'false'})
+
 @pytest.mark.parametrize('data_gen', all_basic_gens + decimal_gens, ids=idfn)
 # https://github.com/NVIDIA/spark-rapids/issues/12019
 @disable_ansi_mode
