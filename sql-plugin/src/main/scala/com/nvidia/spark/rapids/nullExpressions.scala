@@ -19,7 +19,7 @@ package com.nvidia.spark.rapids
 import scala.collection.mutable
 
 import ai.rapids.cudf.{ast, BinaryOp, ColumnVector, ColumnView, DType, Scalar}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.ShimExpression
 
@@ -55,12 +55,70 @@ object GpuNvl {
 case class GpuCoalesce(children: Seq[Expression]) extends GpuExpression
     with ShimExpression with ComplexTypeMergingExpression {
 
+  // Spark evaluates the children of a row from left to right and stops at the first non-null
+  // value, so a child after the first only runs on the rows that every earlier child leaves null.
+  // That matters only when such a child can fail, as try_variant_get does for a malformed
+  // Variant. Otherwise evaluating every child on every row gives the same result and is cheaper.
+  @transient private lazy val laterChildHasSideEffects: Boolean =
+    anyHasSideEffects(children.drop(1))
+
+  private def anyHasSideEffects(exprs: Seq[Expression]): Boolean = exprs.exists {
+    case e: GpuExpression => e.hasSideEffects
+    case _ => false
+  }
+
   override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    if (laterChildHasSideEffects) {
+      evalShortCircuit(children, batch)
+    } else {
+      evalAll(children, batch)
+    }
+  }
+
+  /**
+   * Evaluates the first of `exprs` on every row of `batch`, and each later one only on the rows
+   * that all the ones before it leave null, by filtering those rows out of the batch and
+   * gathering the results back. Once none of the remaining children can fail, they are evaluated
+   * together on the rows that are still null.
+   */
+  private def evalShortCircuit(exprs: Seq[Expression], batch: ColumnarBatch): GpuColumnVector = {
+    if (!anyHasSideEffects(exprs.tail)) {
+      evalAll(exprs, batch)
+    } else {
+      val first = exprs.head.columnarEval(batch)
+      val nulls = closeOnExcept(first)(_.getBase.getNullCount)
+      if (nulls == 0) {
+        // Every row is decided, which includes a batch without rows.
+        withResource(first)(f => GpuColumnVector.from(f.getBase.incRefCount(), dataType))
+      } else if (nulls == batch.numRows()) {
+        // No row is decided, so the rest run on the whole batch without filtering it.
+        first.close()
+        evalShortCircuit(exprs.tail, batch)
+      } else {
+        withResource(first) { _ =>
+          withResource(first.getBase.isNull) { open =>
+            val types = GpuColumnVector.extractTypes(batch)
+            val rest = withResource(GpuColumnVector.filter(batch, types, open)) { openRows =>
+              evalShortCircuit(exprs.tail, openRows)
+            }
+            withResource(rest) { _ =>
+              withResource(GpuExpressionWithSideEffectUtils.gather(open, rest)) { expanded =>
+                GpuColumnVector.from(GpuNvl(first.getBase, expanded), dataType)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /** Evaluates every one of `exprs` on every row of `batch`, keeping the first non-null value. */
+  private def evalAll(exprs: Seq[Expression], batch: ColumnarBatch): GpuColumnVector = {
     // runningResult has precedence over runningScalar
     var runningResult: ColumnVector = null
     var runningScalar: GpuScalar = null
     try {
-      children.reverse.foreach(expr => {
+      exprs.reverse.foreach(expr => {
         expr.columnarEvalAny(batch) match {
           case data: GpuColumnVector =>
             try {

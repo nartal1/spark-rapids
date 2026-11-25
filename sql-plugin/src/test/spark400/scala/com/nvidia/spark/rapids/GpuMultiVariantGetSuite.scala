@@ -26,14 +26,14 @@ import java.util.{Arrays, Optional}
 import scala.collection.mutable
 
 import ai.rapids.cudf.{ColumnVector, ColumnView, DType, HostColumnVector}
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.spill.SpillFramework
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq,
-  BoundReference, Expression, Literal, NamedExpression}
+  BoundReference, Coalesce, Expression, Literal, NamedExpression}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.rapids.{GpuAnd, GpuGetStructField, GpuOr}
@@ -645,5 +645,221 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     val expected = fields.map(sparkValues(rows, _))
     assert(project(enabled = true) == expected)
     assert(project(enabled = false) == expected)
+  }
+
+  // COALESCE. Spark runs a child after the first only on the rows that every earlier child
+  // leaves null, so an extraction there must not fail on a row that Spark never gives it.
+
+  /** A batch of a Variant column followed by string columns. */
+  private def withStringsBatch[T](
+      input: Seq[Option[Array[Byte]]],
+      strings: Seq[String]*)(f: ColumnarBatch => T): T = {
+    val columns = closeOnExcept(new GpuColumnVector(VariantType, variantColumn(input))) {
+      variant =>
+        variant +: strings.map { values =>
+          assert(values.length == input.length)
+          new GpuColumnVector(StringType, ColumnVector.fromStrings(values: _*))
+        }
+    }
+    withResource(new ColumnarBatch(columns.toArray, input.length))(f)
+  }
+
+  private def stringRef(ordinal: Int): GpuBoundReference =
+    GpuBoundReference(ordinal, StringType, nullable = true)(NamedExpression.newExprId,
+      s"s$ordinal")
+
+  private def cpuString(ordinal: Int): BoundReference =
+    BoundReference(ordinal, StringType, nullable = true)
+
+  /** Spark's result for each row, or the message of the first error Spark raises. */
+  private def sparkRows(
+      input: Seq[Option[Array[Byte]]],
+      strings: Seq[Seq[String]],
+      exprs: Seq[Expression]): Either[String, Seq[Seq[Any]]] = {
+    try {
+      Right(input.indices.map { i =>
+        val row = InternalRow.fromSeq(input(i).map(new VariantVal(_, metadata)).orNull +:
+          strings.map(c => Option(c(i)).map(UTF8String.fromString).orNull))
+        exprs.map(e => Option(e.eval(row)).map(_.toString).orNull)
+      })
+    } catch {
+      case e: Exception => Left(e.getMessage)
+    }
+  }
+
+  private def gpuRows(
+      input: Seq[Option[Array[Byte]]],
+      strings: Seq[Seq[String]],
+      eval: ColumnarBatch => Seq[ColumnView]): Either[String, Seq[Seq[Any]]] = {
+    withStringsBatch(input, strings: _*) { batch =>
+      try {
+        val columns = eval(batch).map { c =>
+          withResource(c)(hostValues(_, StringType))
+        }
+        Right(input.indices.map(i => columns.map(_(i))))
+      } catch {
+        case e: Exception => Left(e.getMessage)
+      }
+    }
+  }
+
+  private val malformed = Some(Array.emptyByteArray)
+  private val unknownAtH = unknownPrimitive(17, 8)
+
+  test("COALESCE runs a later extraction only on the rows its head leaves null") {
+    val s = Field("$.s", StringType)
+    val gpu = GpuCoalesce(Seq(stringRef(1), s.gpu(inputRef)))
+    val cpu = Coalesce(Seq(cpuString(1), s.cpu))
+    def check(input: Seq[Option[Array[Byte]]], heads: Seq[String]): Unit = {
+      val expected = sparkRows(input, Seq(heads), Seq(cpu))
+      assert(gpuRows(input, Seq(heads), b => Seq(gpu.columnarEval(b).getBase)) == expected)
+    }
+    // Every head is set, so the malformed values are never read: Spark returns the heads.
+    check(Seq(malformed, malformed), Seq("h0", "h1"))
+    // Mixed heads: only rows 1, 3 and 4 are extracted.
+    check(Seq(malformed, rows.head, malformed, None, Some(obj())),
+      Seq("h0", null, "h2", null, null))
+    // No head is set: every row is extracted.
+    check(Seq(rows.head, rows(1), None), Seq(null, null, null))
+    check(Seq.empty, Seq.empty)
+    // A row that needs a malformed value raises Spark's error.
+    val input = Seq(rows.head, malformed)
+    val failing = sparkRows(input, Seq(Seq("h0", null)), Seq(cpu))
+    assert(failing.left.exists(_.contains("MALFORMED_VARIANT")))
+    assert(gpuRows(input, Seq(Seq("h0", null)), b => Seq(gpu.columnarEval(b).getBase)) ==
+      failing)
+  }
+
+  test("COALESCE runs each later extraction only where all the children before it are null") {
+    // $.h holds a primitive that Spark rejects when the path reaches it.
+    val s = Field("$.s", StringType)
+    val h = Field("$.h", StringType)
+    val gpu = GpuCoalesce(Seq(stringRef(1), s.gpu(inputRef), h.gpu(inputRef)))
+    val cpu = Coalesce(Seq(cpuString(1), s.cpu, h.cpu))
+    def check(input: Seq[Option[Array[Byte]]], heads: Seq[String]): Unit = {
+      val expected = sparkRows(input, Seq(heads), Seq(cpu))
+      assert(gpuRows(input, Seq(heads), b => Seq(gpu.columnarEval(b).getBase)) == expected)
+    }
+    val input = Seq(Some(obj("s" -> str("x"), "h" -> unknownAtH)), Some(obj("h" -> str("y"))),
+      malformed, Some(obj()), None)
+    check(input, Seq(null, null, "h2", null, null))
+    assert(sparkRows(input, Seq(Seq(null, null, "h2", null, null)), Seq(cpu)) ==
+      Right(Seq(Seq("x"), Seq("y"), Seq("h2"), Seq(null), Seq(null))))
+    val failing = input :+ Some(obj("h" -> unknownAtH))
+    val heads = Seq(null, null, "h2", null, null, null)
+    assert(sparkRows(failing, Seq(heads), Seq(cpu)).left.exists(
+      _.contains("UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT")))
+    check(failing, heads)
+  }
+
+  /** Passes its child through and records the number of rows of each evaluation. */
+  private case class RowCounting(child: Expression, canFail: Boolean)
+      extends GpuUnaryExpression {
+    val seen: mutable.ArrayBuffer[Long] = mutable.ArrayBuffer.empty[Long]
+    override def dataType: DataType = child.dataType
+    override def hasSideEffects: Boolean = canFail || super.hasSideEffects
+    override protected def doColumnar(input: GpuColumnVector): ColumnVector = {
+      seen.synchronized(seen += input.getRowCount)
+      input.getBase.incRefCount()
+    }
+  }
+
+  test("COALESCE evaluates every child on every row unless a later one can fail") {
+    val heads = Seq("a", null, "c", null, null)
+    val seconds = Seq(null, "b", null, null, "e")
+    val input = heads.map(_ => Some(obj()))
+    def run(children: Seq[Expression], expected: Seq[String]): Unit = {
+      val result = gpuRows(input, Seq(heads, seconds),
+        b => Seq(GpuCoalesce(children).columnarEval(b).getBase))
+      assert(result == Right(expected.map(Seq(_))))
+    }
+    def z(canFail: Boolean) = RowCounting(GpuLiteral("z", StringType), canFail)
+
+    // Nothing after the head can fail: one evaluation of every row, as before.
+    val eager = z(canFail = false)
+    run(Seq(stringRef(1), eager), Seq("a", "z", "c", "z", "z"))
+    assert(eager.seen == Seq(5))
+    // A head that can fail is always evaluated on every row and does not change that.
+    val head = RowCounting(stringRef(1), canFail = true)
+    val last = z(canFail = false)
+    run(Seq(head, last), Seq("a", "z", "c", "z", "z"))
+    assert(head.seen == Seq(5) && last.seen == Seq(5))
+
+    // A later child that can fail sees only the rows the head leaves null.
+    val lazyZ = z(canFail = true)
+    run(Seq(stringRef(1), lazyZ), Seq("a", "z", "c", "z", "z"))
+    assert(lazyZ.seen == Seq(3))
+    // Each child sees only the rows that every child before it leaves null.
+    val second = RowCounting(stringRef(2), canFail = true)
+    val third = z(canFail = true)
+    run(Seq(stringRef(1), second, third), Seq("a", "b", "c", "z", "e"))
+    assert(second.seen == Seq(3) && third.seen == Seq(1))
+    // Once nothing after a child can fail, the rest run together on the open rows.
+    val secondOnly = RowCounting(stringRef(2), canFail = true)
+    val thirdEager = z(canFail = false)
+    run(Seq(stringRef(1), secondOnly, thirdEager), Seq("a", "b", "c", "z", "e"))
+    assert(secondOnly.seen == Seq(3) && thirdEager.seen == Seq(3))
+
+    // A head without nulls decides every row, and a head of only nulls leaves every row open.
+    val unused = z(canFail = true)
+    assert(gpuRows(input, Seq(Seq("1", "2", "3", "4", "5")),
+      b => Seq(GpuCoalesce(Seq(stringRef(1), unused)).columnarEval(b).getBase)) ==
+      Right(Seq("1", "2", "3", "4", "5").map(Seq(_))))
+    assert(unused.seen.isEmpty)
+    val all = z(canFail = true)
+    assert(gpuRows(input, Seq(heads.map(_ => null)),
+      b => Seq(GpuCoalesce(Seq(stringRef(1), all)).columnarEval(b).getBase)) ==
+      Right(heads.map(_ => Seq("z"))))
+    assert(all.seen == Seq(5))
+    val empty = z(canFail = true)
+    assert(gpuRows(Seq.empty, Seq(Seq.empty),
+      b => Seq(GpuCoalesce(Seq(stringRef(1), empty)).columnarEval(b).getBase)) ==
+      Right(Seq.empty))
+    assert(empty.seen.isEmpty)
+  }
+
+  test("COALESCE keeps later extractions lazy in tiered projections, combined or not") {
+    val headAttr = AttributeReference("head", StringType)()
+    val s = Field("$.s", StringType)
+    val h = Field("$.h", StringType)
+    val c = Field("$.a.c", StringType)
+    // $.s and $.a.c always run and are combined; $.h runs only where COALESCE needs it.
+    val exprs = Seq(
+      GpuAlias(GpuCoalesce(Seq(s.gpu(v), h.gpu(v))), "sh")(),
+      GpuAlias(c.gpu(v), "c")(),
+      GpuAlias(GpuCoalesce(Seq(headAttr, h.gpu(v))), "head_h")())
+    val cpu = Seq(Coalesce(Seq(s.cpu, h.cpu)), c.cpu, Coalesce(Seq(cpuString(1), h.cpu)))
+    def project(enabled: Boolean, input: Seq[Option[Array[Byte]]], heads: Seq[String]) = {
+      val conf = new SQLConf
+      conf.setConfString(RapidsConf.ENABLE_COMBINED_EXPR_PREFIX + "GpuVariantGet",
+        enabled.toString)
+      val tiered = GpuBindReferences.bindGpuReferencesTieredNoMetrics(exprs,
+        AttributeSeq(Seq(v, headAttr)), conf)
+      val combined = multis(tiered.exprTiers.flatten)
+      assert(combined.nonEmpty == enabled)
+      assert(combined.flatMap(_.fields.map(_.path)).toSet ==
+        (if (enabled) Set("$.s", "$.a.c") else Set.empty[String]))
+      gpuRows(input, Seq(heads), b => withResource(tiered.project(b)) { out =>
+        exprs.indices.map(i => out.column(i).asInstanceOf[GpuColumnVector].getBase
+          .incRefCount())
+      })
+    }
+    val input = Seq(Some(obj("s" -> str("x"), "h" -> unknownAtH)),
+      Some(obj("a" -> obj("c" -> str("y")), "h" -> str("z"))), None, Some(obj()))
+    val heads = Seq("h0", null, null, "h3")
+    val expected = sparkRows(input, Seq(heads), cpu)
+    assert(expected == Right(Seq(Seq("x", null, "h0"), Seq("z", "y", "z"),
+      Seq(null, null, null), Seq(null, null, "h3"))))
+    // Row 4 needs $.h only for head_h, and Spark rejects it there.
+    val failing = input :+ Some(obj("s" -> str("q"), "h" -> unknownAtH))
+    val failingHeads = heads :+ null
+    val failure = sparkRows(failing, Seq(failingHeads), cpu)
+    assert(failure.left.exists(_.contains("UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT")))
+    Seq(true, false).foreach { enabled =>
+      withClue(s"combined=$enabled") {
+        assert(project(enabled, input, heads) == expected)
+        assert(project(enabled, failing, failingHeads) == failure)
+      }
+    }
   }
 }
