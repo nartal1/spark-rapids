@@ -1,0 +1,649 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["400","420"],"carryForward":"all"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
+spark-rapids-shim-json-lines ***/
+package com.nvidia.spark.rapids
+
+import java.nio.{ByteBuffer, ByteOrder}
+import java.util.{Arrays, Optional}
+
+import scala.collection.mutable
+
+import ai.rapids.cudf.{ColumnVector, ColumnView, DType, HostColumnVector}
+import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.spill.SpillFramework
+import org.scalatest.BeforeAndAfterAll
+import org.scalatest.funsuite.AnyFunSuite
+
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{AttributeReference, AttributeSeq,
+  BoundReference, Expression, Literal, NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.{GpuAnd, GpuGetStructField, GpuOr}
+import org.apache.spark.sql.rapids.catalyst.expressions.GpuEquivalentExpressions
+import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, Decimal, DecimalType,
+  DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType,
+  VariantType}
+import org.apache.spark.sql.vectorized.ColumnarBatch
+import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
+
+class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
+  private var previousProbe: Option[Boolean] = None
+
+  override def beforeAll(): Unit = {
+    super.beforeAll()
+    previousProbe = GpuVariantGet.multiFieldCudfAvailableOverride
+    GpuVariantGet.multiFieldCudfAvailableOverride = None
+    // The CPU bridge uses spillable columnar-to-row conversion, even for small batches.
+    SpillFramework.initialize(new RapidsConf(Map(
+      RapidsConf.CHUNKED_PACK_BOUNCE_BUFFER_SIZE.key -> "1MB",
+      RapidsConf.CHUNKED_PACK_BOUNCE_BUFFER_COUNT.key -> "1",
+      RapidsConf.SPILL_TO_DISK_BOUNCE_BUFFER_SIZE.key -> "1MB",
+      RapidsConf.SPILL_TO_DISK_BOUNCE_BUFFER_COUNT.key -> "1")))
+  }
+
+  override def afterAll(): Unit = {
+    try {
+      SpillFramework.shutdown()
+      GpuVariantGet.multiFieldCudfAvailableOverride = previousProbe
+    } finally {
+      super.afterAll()
+    }
+  }
+
+  // A small Variant encoder: one-byte field ids, offsets and sizes, and keys sorted by name, so
+  // that a field's id order is its name order. DBR does not expose the OSS VariantBuilder.
+  private val keys = Seq("a", "b", "c", "d", "h", "n", "p", "s", "x", "y")
+  private val metadata: Array[Byte] = {
+    val bytes = keys.map(_.getBytes("UTF-8"))
+    Array[Byte](1, keys.length.toByte) ++ bytes.scanLeft(0)(_ + _.length).map(_.toByte) ++
+      bytes.flatten
+  }
+
+  private def obj(fields: (String, Array[Byte])*): Array[Byte] = {
+    val sorted = fields.sortBy(_._1)
+    val offsets = sorted.scanLeft(0)(_ + _._2.length)
+    Array[Byte](2, sorted.length.toByte) ++ sorted.map(f => keys.indexOf(f._1).toByte) ++
+      offsets.map(_.toByte) ++ sorted.flatMap(_._2)
+  }
+
+  private def arr(elements: Array[Byte]*): Array[Byte] = {
+    val offsets = elements.scanLeft(0)(_ + _.length)
+    Array[Byte](3, elements.length.toByte) ++ offsets.map(_.toByte) ++ elements.flatten
+  }
+
+  private def int8(v: Int): Array[Byte] = Array[Byte](12, v.toByte)
+  private def int16(v: Int): Array[Byte] = Array[Byte](16, v.toByte, (v >> 8).toByte)
+  private def str(s: String): Array[Byte] = {
+    val utf8 = s.getBytes("UTF-8")
+    Array(((utf8.length << 2) | 1).toByte) ++ utf8
+  }
+  private def dbl(d: Double): Array[Byte] =
+    Array[Byte](28) ++ ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putDouble(d).array
+  private def dec4(unscaled: Int, scale: Int): Array[Byte] =
+    Array[Byte](32, scale.toByte) ++
+      ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(unscaled).array
+  private def unknownPrimitive(id: Int, payload: Int): Array[Byte] =
+    Array((id << 2).toByte) ++ new Array[Byte](payload)
+  private val variantNull = Array[Byte](0)
+  private val variantTrue = Array[Byte](4)
+
+  // Covers decoded values, missing paths, Variant nulls, a SQL-null parent (None), type
+  // mismatches that need the CPU, non-ASCII strings, arrays and decimals.
+  private val rows: Seq[Option[Array[Byte]]] = Seq(
+    Some(obj("a" -> obj("b" -> int8(1), "c" -> str("x")), "b" -> int16(300),
+      "d" -> arr(int8(1), int8(2)), "h" -> int8(3), "n" -> dec4(12345, 2), "s" -> str("hi"),
+      "x" -> dbl(1.5), "y" -> variantTrue)),
+    Some(obj("a" -> obj("b" -> int8(-7)), "b" -> int8(5), "d" -> arr(int8(4)),
+      "h" -> str("oops"), "n" -> dec4(-5, 1), "s" -> str("été"), "x" -> dbl(-0.25),
+      "y" -> variantTrue)),
+    Some(obj("a" -> variantNull, "b" -> variantNull, "s" -> variantNull, "n" -> dec4(1, 0))),
+    None,
+    Some(obj()),
+    Some(obj("a" -> obj("c" -> str("y")), "b" -> int16(-32000), "h" -> str("12"),
+      "n" -> dec4(99, 3))))
+
+  private case class Field(path: String, dataType: DataType) {
+    def cpu: VariantGet = VariantGet(BoundReference(0, VariantType, nullable = true),
+      Literal(path), dataType, failOnError = false, timeZoneId = Some("UTC"))
+    def gpu(child: Expression): GpuVariantGet = GpuVariantGet(child, path, dataType, cpu)
+    def spec: VariantFieldSpec = VariantFieldSpec(path, dataType, cpu)
+  }
+
+  // Clean fields that stay on the GPU, $.b read as two types, $.b as a string and $.h, which
+  // need the CPU, a decimal with missing rows, which needs the CPU, and a missing path.
+  private val fields = Seq(
+    Field("$.a.b", IntegerType), Field("$.a.c", StringType), Field("$.b", LongType),
+    Field("$.b", ShortType), Field("$.b", StringType), Field("$.d[0]", ByteType),
+    Field("$.d[1]", IntegerType), Field("$.h", IntegerType), Field("$.n", DecimalType(10, 2)),
+    Field("$.s", StringType), Field("$.x", DoubleType), Field("$.y", BooleanType),
+    Field("$.missing", FloatType))
+
+  private val inputRef =
+    GpuBoundReference(0, VariantType, nullable = true)(NamedExpression.newExprId, "v")
+
+  private val byteListType = new HostColumnVector.ListType(
+    true, new HostColumnVector.BasicType(false, DType.UINT8))
+
+  private def byteLists(values: Seq[Array[Byte]]): ColumnVector =
+    ColumnVector.fromLists(byteListType, values.map(b => Arrays.asList(b.map(Byte.box): _*)): _*)
+
+  /** An owning Variant column; a None row has a SQL-null parent over `hidden`. */
+  private def variantColumn(
+      input: Seq[Option[Array[Byte]]],
+      hidden: Array[Byte] = obj()): ColumnVector = {
+    val values = input.map(_.getOrElse(hidden))
+    withResource(byteLists(values)) { value =>
+      withResource(byteLists(values.map(_ => metadata))) { meta =>
+        val validity = input.zipWithIndex.map { case (row, i) =>
+          row.map(_ => java.lang.Integer.valueOf(i)).orNull
+        }
+        withResource(ColumnVector.fromBoxedInts(validity: _*)) { mask =>
+          withResource(new ColumnView(DType.STRUCT, input.length,
+              Optional.of[java.lang.Long](mask.getNullCount), mask.getValid, null,
+              Array[ColumnView](value, meta))) { view =>
+            view.copyToColumnVector()
+          }
+        }
+      }
+    }
+  }
+
+  private def withBatch[T](
+      input: Seq[Option[Array[Byte]]],
+      hidden: Array[Byte] = obj())(f: ColumnarBatch => T): T = {
+    val column = new GpuColumnVector(VariantType, variantColumn(input, hidden))
+    withResource(new ColumnarBatch(Array(column), input.length))(f)
+  }
+
+  private def hostValues(column: ColumnView, dataType: DataType): Seq[Any] = {
+    withResource(column.copyToHost()) { host =>
+      (0 until host.getRowCount.toInt).map { i =>
+        if (host.isNull(i)) {
+          null
+        } else {
+          dataType match {
+            case BooleanType => host.getBoolean(i)
+            case ByteType => host.getByte(i)
+            case ShortType => host.getShort(i)
+            case IntegerType => host.getInt(i)
+            case LongType => host.getLong(i)
+            case FloatType => host.getFloat(i)
+            case DoubleType => host.getDouble(i)
+            case StringType => host.getJavaString(i)
+            case _: DecimalType => host.getBigDecimal(i)
+            case other => fail(s"unexpected type $other")
+          }
+        }
+      }
+    }
+  }
+
+  private def sparkValues(input: Seq[Option[Array[Byte]]], field: Field): Seq[Any] = {
+    val cpu = field.cpu
+    input.map { row =>
+      val value = cpu.eval(InternalRow(row.map(new VariantVal(_, metadata)).orNull))
+      value match {
+        case s: UTF8String => s.toString
+        case d: Decimal => d.toJavaBigDecimal
+        case other => other
+      }
+    }
+  }
+
+  private def multi(
+      fs: Seq[Field],
+      maxPathsPerCall: Int = 16,
+      maxExtraBytesPerCall: Long = DefaultExtraBytes): GpuMultiVariantGet =
+    GpuMultiVariantGet(inputRef, fs.map(_.spec))(maxPathsPerCall, maxExtraBytesPerCall)
+
+  private val DefaultExtraBytes = 256L << 20
+
+  /** Evaluates the combined expression and checks every slot against Spark and the single. */
+  private def assertMatchesSpark(
+      input: Seq[Option[Array[Byte]]],
+      fs: Seq[Field],
+      expression: GpuMultiVariantGet,
+      hidden: Array[Byte] = obj()): Unit = {
+    withBatch(input, hidden) { batch =>
+      withResource(expression.columnarEval(batch)) { result =>
+        assert(result.getBase.getNumChildren == fs.length)
+        fs.zipWithIndex.foreach { case (field, i) =>
+          withClue(field) {
+            val expected = sparkValues(input, field)
+            val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
+              hostValues(child, field.dataType)
+            }
+            val single = withResource(field.gpu(inputRef).columnarEval(batch)) { col =>
+              hostValues(col.getBase, field.dataType)
+            }
+            assert(combined == expected)
+            assert(single == expected)
+          }
+        }
+      }
+    }
+  }
+
+  test("combined fields match Spark and the single expressions") {
+    assertMatchesSpark(rows, fields, multi(fields))
+  }
+
+  test("chunking by path count and by byte budget does not change results") {
+    Seq(1, 2, 3, 16).foreach { maxPaths =>
+      withClue(s"maxPathsPerCall=$maxPaths") {
+        assertMatchesSpark(rows, fields, multi(fields, maxPathsPerCall = maxPaths))
+      }
+    }
+    // A budget too small for a second path extracts one path per call.
+    assertMatchesSpark(rows, fields, multi(fields, maxExtraBytesPerCall = 0))
+  }
+
+  test("calls are planned from the row count, the value bytes and the nesting of paths") {
+    import GpuVariantMultiExtraction.planCalls
+    val disjoint = (0 until 16).map(i => s"$$.f$i")
+    // 13 bytes per extra path and row: all 16 fit at 1M rows, 3 per call at 8M rows.
+    assert(planCalls(disjoint, 1L << 20, 1L << 30, 16, DefaultExtraBytes) == Seq(disjoint))
+    assert(planCalls(disjoint, 8L << 20, 1L << 30, 16, DefaultExtraBytes).map(_.length) ==
+      Seq(3, 3, 3, 3, 3, 1))
+    assert(planCalls(disjoint, 100, 0, 4, DefaultExtraBytes).map(_.length) == Seq(4, 4, 4, 4))
+    assert(planCalls(disjoint, 100, 0, 16, 0).map(_.length) == Seq.fill(16)(1))
+    assert(planCalls(disjoint, 0, 0, 16, 0) == Seq(disjoint))
+    // Disjoint values share the value bytes, but a path under another one in the same call
+    // copies them again.
+    val big = 300L << 20
+    assert(planCalls(Seq("$.a", "$.b", "$.c[0]"), 1000, big, 16, DefaultExtraBytes).length == 1)
+    assert(planCalls(Seq("$.a", "$.a.b"), 1000, big, 16, DefaultExtraBytes) ==
+      Seq(Seq("$.a"), Seq("$.a.b")))
+    assert(planCalls(Seq("$.a", "$.a[0]", "$.b"), 1000, 1 << 20, 16, DefaultExtraBytes) ==
+      Seq(Seq("$.a", "$.a[0]", "$.b")))
+    // A shared name prefix is not a path prefix.
+    assert(planCalls(Seq("$.a", "$.ab"), 1000, big, 16, DefaultExtraBytes).length == 1)
+  }
+
+  test("all SQL-null parents, an empty batch and a sliced input stay equivalent") {
+    assertMatchesSpark(Seq(None, None), fields, multi(fields))
+    assertMatchesSpark(Seq.empty, fields, multi(fields))
+    // A borrowed view with a nonzero offset is normalized once for every field: every
+    // extraction shares the checks built over that one normalized view.
+    withResource(variantColumn(rows)) { variant =>
+      withResource(variant.splitAsViews(2)) { views =>
+        val tail = rows.drop(2)
+        val checks = mutable.Set[GpuVariantExtraction.BatchChecks]()
+        var cpuCalls = 0
+        withResource(GpuVariantMultiExtraction.evaluate(views(1),
+            fields.map(f => (f.path, f.dataType)), 16, DefaultExtraBytes, (extraction, dt) => {
+              checks += extraction.checks
+              GpuVariantGet.decodeVariantField(extraction, dt)
+            }) { slots =>
+          cpuCalls += 1
+          // The CPU sees the same slice.
+          val slice = new GpuColumnVector(VariantType, views(1).copyToColumnVector())
+          withResource(new ColumnarBatch(Array(slice), tail.length)) { batch =>
+            withResource(multi(slots.map(fields)).columnarEval(batch))(_.getBase.incRefCount())
+          }
+        }) { result =>
+          assert(checks.size == 1)
+          assert(cpuCalls == 1)
+          fields.zipWithIndex.foreach { case (field, i) =>
+            withClue(field) {
+              withResource(result.getChildColumnView(i)) { child =>
+                assert(hostValues(child, field.dataType) == sparkValues(tail, field))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private def evaluateWithHook(
+      input: Seq[Option[Array[Byte]]],
+      fs: Seq[Field],
+      decode: (GpuVariantExtraction.Extraction, DataType) => Option[ColumnVector] =
+        GpuVariantGet.decodeVariantField)(
+      onCpu: Seq[Int] => Unit): Seq[Seq[Any]] = {
+    withResource(variantColumn(input)) { variant =>
+      withResource(GpuVariantMultiExtraction.evaluate(variant,
+          fs.map(f => (f.path, f.dataType)), 16, DefaultExtraBytes, decode) { slots =>
+        onCpu(slots)
+        val children = slots.map { i =>
+          withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
+            ColumnVector.fromScalar(s, input.length)
+          }
+        }
+        withResource(children)(c => ColumnVector.makeStruct(input.length, c: _*))
+      }) { result =>
+        fs.indices.map { i =>
+          withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
+        }
+      }
+    }
+  }
+
+  test("only the fields that need Spark's semantics go to the CPU, in one call") {
+    val clean = Seq(Field("$.a.b", IntegerType), Field("$.s", StringType),
+      Field("$.y", BooleanType))
+    def cpuCalls(fs: Seq[Field]): Seq[Seq[Int]] = {
+      val calls = mutable.ArrayBuffer[Seq[Int]]()
+      val values = evaluateWithHook(rows, fs)(calls += _)
+      fs.indices.filterNot(calls.flatten.contains).foreach { i =>
+        withClue(fs(i))(assert(values(i) == sparkValues(rows, fs(i))))
+      }
+      calls.toSeq
+    }
+    assert(cpuCalls(clean).isEmpty)
+    // A heterogeneous field falls back alone.
+    assert(cpuCalls(clean :+ Field("$.h", IntegerType)) == Seq(Seq(3)))
+    // A decimal with missing rows falls back alone, while missing rows keep others on the GPU.
+    assert(cpuCalls(Field("$.n", DecimalType(10, 2)) +: clean) == Seq(Seq(0)))
+    // Two uncovered fields share one call, and so does a group where every field falls back.
+    assert(cpuCalls(Seq(Field("$.h", IntegerType), Field("$.a.b", IntegerType),
+      Field("$.b", StringType))) == Seq(Seq(0, 2)))
+    assert(cpuCalls(Seq(Field("$.h", IntegerType), Field("$.b", StringType))) ==
+      Seq(Seq(0, 1)))
+  }
+
+  test("one extraction serves every field with the same path") {
+    val seen = mutable.ArrayBuffer[(GpuVariantExtraction.Extraction, String)]()
+    val fs = Seq(Field("$.b", LongType), Field("$.s", StringType), Field("$.b", ShortType),
+      Field("$.b", StringType))
+    evaluateWithHook(rows, fs, (extraction, dt) => {
+      seen += extraction -> extraction.path
+      GpuVariantGet.decodeVariantField(extraction, dt)
+    })(_ => ())
+    assert(seen.map(_._2) == Seq("$.b", "$.b", "$.b", "$.s"))
+    assert(seen.take(3).forall(_._1 eq seen.head._1))
+    assert(!(seen(3)._1 eq seen.head._1))
+  }
+
+  test("no extraction is open while the CPU fallback runs") {
+    val held = mutable.ArrayBuffer[ColumnVector]()
+    var calls = 0
+    evaluateWithHook(rows, fields, (extraction, dt) => {
+      held += extraction.getValue
+      held += extraction.getStatus
+      GpuVariantGet.decodeVariantField(extraction, dt)
+    }) { _ =>
+      calls += 1
+      assert(held.nonEmpty)
+      held.foreach(column => assert(column.getRefCount == 0))
+    }
+    assert(calls == 1)
+  }
+
+  test("input checks run once per batch and shared prefixes are resolved once") {
+    val checks = mutable.Set[GpuVariantExtraction.BatchChecks]()
+    // Every field has missing rows, so each one consults the size, root and prefix checks;
+    // $[0] also needs the metadata header check.
+    val fs = Seq(Field("$.a.b", IntegerType), Field("$.a.c", StringType),
+      Field("$[0]", IntegerType), Field("$.x.y", IntegerType), Field("$.a.b", LongType))
+    val values = evaluateWithHook(rows, fs, (extraction, dt) => {
+      checks += extraction.checks
+      GpuVariantGet.decodeVariantField(extraction, dt)
+    })(slots => fail(s"unexpected CPU fallback for $slots"))
+    fs.indices.foreach(i => withClue(fs(i))(assert(values(i) == sparkValues(rows, fs(i)))))
+    assert(checks.size == 1)
+    val shared = checks.head
+    assert(shared.sizeCheckRuns == 1)
+    assert(shared.headerCheckRuns == 1)
+    assert(shared.rootCheckRuns == 1)
+    // $.a for both $.a fields, and $.x.
+    assert(shared.prefixesResolved == 2)
+  }
+
+  test("prefix checks are resolved once per batch and stop at a known answer") {
+    def primitive17 = unknownPrimitive(17, 8)
+    withResource(variantColumn(Seq(Some(obj("p" -> obj("a" -> obj()))), Some(obj())))) {
+      variant =>
+        val seen = mutable.ArrayBuffer[GpuVariantExtraction.BatchChecks]()
+        GpuVariantExtraction.withRawExtractions(variant, Seq("$.p.a.b.c", "$.p.a.x"), 16) {
+          extraction =>
+            seen += extraction.checks
+            assert(!extraction.hasUnrecognizedPrimitiveStep(Seq(17)))
+        }
+        // $.p, $.p.a and $.p.a.b; the second path finds $.p and $.p.a in the memo.
+        assert(seen.head eq seen.last)
+        assert(seen.head.prefixesResolved == 3)
+    }
+    withResource(variantColumn(Seq(Some(obj("p" -> obj("a" -> primitive17))), Some(obj())))) {
+      variant =>
+        val seen = mutable.ArrayBuffer[GpuVariantExtraction.BatchChecks]()
+        GpuVariantExtraction.withRawExtractions(variant, Seq("$.p.a.b.c", "$.p.a.x"), 16) {
+          extraction =>
+            seen += extraction.checks
+            assert(extraction.hasUnrecognizedPrimitiveStep(Seq(17)))
+        }
+        // $.p, then $.p.a settles it; the second path finds $.p.a in the memo.
+        assert(seen.head.prefixesResolved == 2)
+    }
+    // The first prefix that settles the answer stops the check, as the single extraction
+    // always has.
+    withResource(variantColumn(Seq(Some(obj("p" -> primitive17))))) { variant =>
+      GpuVariantExtraction.withRawExtractions(variant, Seq("$.p.a.b"), 1) { extraction =>
+        assert(extraction.hasUnrecognizedPrimitiveStep(Seq(17)))
+        assert(extraction.checks.prefixesResolved == 1)
+      }
+    }
+  }
+
+  test("malformed rows raise Spark's error, and the first failing row decides which") {
+    // Row 1 fails only $.b.x and row 2 only $.a.x. Spark evaluates row by row, so the
+    // projection ($.a.x, $.b.x) raises row 1's error, for type ID 17. Evaluated one field at a
+    // time, $.a.x would raise row 2's error first, for type ID 18.
+    val input = Seq(Some(obj("a" -> obj(), "b" -> obj())),
+      Some(obj("a" -> obj(), "b" -> unknownPrimitive(17, 8))),
+      Some(obj("a" -> unknownPrimitive(18, 8), "b" -> obj())))
+    val fs = Seq(Field("$.a.x", IntegerType), Field("$.b.x", IntegerType))
+    val cpuError = intercept[Exception] {
+      input.foreach(row => fs.foreach(f => sparkValues(Seq(row), f)))
+    }
+    assert(cpuError.getMessage.contains("UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT"))
+    withBatch(input) { batch =>
+      val combinedError = intercept[Exception](multi(fs).columnarEval(batch).close())
+      assert(combinedError.getMessage == cpuError.getMessage)
+    }
+    // An empty value fails Spark's constructor for every field.
+    val malformed = Seq(rows.head, Some(Array.emptyByteArray))
+    withBatch(malformed) { batch =>
+      val error = intercept[Exception](multi(fields).columnarEval(batch).close())
+      assert(error.getMessage.contains("MALFORMED_VARIANT"))
+    }
+    // Under a SQL-null parent the same bytes are hidden.
+    assertMatchesSpark(Seq(rows.head, None), fields, multi(fields),
+      hidden = Array.emptyByteArray)
+  }
+
+  test("bridges are cached per set of fallen-back fields, up to a limit") {
+    val expression = multi((0 until 5).map(i => Field(s"$$.f$i", IntegerType)))
+    val first = expression.bridgeFor(Seq(0))
+    assert(expression.bridgeFor(Seq(0)) eq first)
+    assert(!(expression.bridgeFor(Seq(0, 1)) eq first))
+    assert(expression.cachedBridgeCount == 2)
+    val subsets = (1 until 32).map(mask => (0 until 5).filter(i => (mask & (1 << i)) != 0))
+    subsets.foreach(expression.bridgeFor)
+    assert(expression.cachedBridgeCount == GpuMultiVariantGet.MaxCachedBridges)
+    // Past the limit a bridge is built for each use and not kept.
+    val uncached = subsets.last
+    assert(!(expression.bridgeFor(uncached) eq expression.bridgeFor(uncached)))
+    assert(expression.bridgeFor(Seq(0)) eq first)
+    assert(expression.bridgeFor(Seq(0, 1)).cpuExpression.dataType ==
+      StructType(Seq(0, 1).map(i => StructField(s"_mvg_$i", IntegerType))))
+  }
+
+  test("bridges receive the metrics") {
+    val processing = new LocalGpuMetric
+    val waiting = new LocalGpuMetric
+    val expression = multi(Seq(Field("$.h", IntegerType), Field("$.a.b", IntegerType)))
+    expression.injectMetrics(Map(GpuMetric.CPU_BRIDGE_PROCESSING_TIME -> processing,
+      GpuMetric.CPU_BRIDGE_WAIT_TIME -> waiting))
+    withBatch(rows.take(1)) { batch =>
+      withResource(expression.columnarEval(batch))(_ => ())
+    }
+    assert(processing.value == 0 && waiting.value == 0)
+    withBatch(rows) { batch =>
+      withResource(expression.columnarEval(batch))(_ => ())
+    }
+    assert(processing.value > 0 && waiting.value > 0)
+  }
+
+  // Grouping, through the same entry point the tiered projection uses.
+
+  private val v = AttributeReference("v", VariantType)()
+  private val w = AttributeReference("w", VariantType)()
+
+  private def combine(exprs: Seq[Expression], conf: SQLConf = new SQLConf): Seq[Expression] =
+    GpuEquivalentExpressions.replaceMultiExpressions(exprs, conf)
+
+  private def multis(exprs: Seq[Expression]): Seq[GpuMultiVariantGet] = {
+    val found = exprs.flatMap(_.collect { case m: GpuMultiVariantGet => m })
+    found.foldLeft(List.empty[GpuMultiVariantGet]) { (acc, m) =>
+      if (acc.exists(_ eq m)) acc else acc :+ m
+    }
+  }
+
+  private def onlyMulti(exprs: Seq[Expression]): GpuMultiVariantGet = {
+    val found = multis(exprs)
+    assert(found.length == 1, s"expected one combined expression in $exprs")
+    found.head
+  }
+
+  private def slotOf(e: Expression): (GpuMultiVariantGet, Int) = e match {
+    case GpuGetStructField(m: GpuMultiVariantGet, ordinal, _) => (m, ordinal)
+    case other => fail(s"not combined: $other")
+  }
+
+  test("extractions over the same input combine into one expression") {
+    val a = Field("$.a", IntegerType).gpu(v)
+    val b = Field("$.b.c", StringType).gpu(v)
+    val decimal = Field("$.a", DecimalType(10, 2)).gpu(v)
+    val result = combine(Seq(a, b, decimal))
+    val m = onlyMulti(result)
+    assert(m.fields.map(f => (f.path, f.dataType)).toSet ==
+      Set(("$.a", IntegerType), ("$.b.c", StringType), ("$.a", DecimalType(10, 2))))
+    assert(result.map(slotOf).map(_._2).toSet == Set(0, 1, 2))
+    result.zip(Seq(a, b, decimal)).foreach { case (replaced, original) =>
+      val (owner, slot) = slotOf(replaced)
+      assert(owner eq m)
+      assert(m.fields(slot).path == original.path)
+      assert(replaced.dataType == original.dataType)
+      assert(replaced.nullable)
+    }
+    // Binding the same expressions again, as a re-executed plan does, combines them again.
+    val again = onlyMulti(combine(Seq(a, b, decimal)))
+    assert(!(again eq m))
+    assert(again.fields == m.fields)
+    assert(onlyMulti(combine(Seq(a, b))).fields.length == 2)
+  }
+
+  test("identical extractions share a slot and different inputs stay apart") {
+    val a = Field("$.a", IntegerType)
+    val result = combine(Seq(a.gpu(v), Field("$.b", LongType).gpu(v), a.gpu(v)))
+    assert(multis(result).length == 1)
+    assert(multis(result).head.fields.length == 2)
+    assert(slotOf(result.head) == slotOf(result(2)))
+
+    val apart = Seq(a.gpu(v), a.gpu(w))
+    assert(combine(apart) == apart)
+    val two = combine(Seq(a.gpu(v), Field("$.b", LongType).gpu(v), a.gpu(w),
+      Field("$.c", StringType).gpu(w)))
+    assert(multis(two).length == 2)
+    assert(multis(two).map(_.child).toSet == Set(v, w))
+  }
+
+  test("a single extraction is not combined") {
+    val single = Seq(Field("$.a", IntegerType).gpu(v))
+    assert(combine(single) == single)
+  }
+
+  test("extractions only inside conditional branches are not combined") {
+    val p = Field("$.p", IntegerType).gpu(v)
+    val t = Field("$.t", IntegerType).gpu(v)
+    val f = Field("$.f", IntegerType).gpu(v)
+    val q = Field("$.q", IntegerType).gpu(v)
+
+    def assertOnlyPredicateAndTopLevel(conditional: Expression): Unit = {
+      withClue(conditional.getClass.getSimpleName) {
+        val result = combine(Seq(conditional, q))
+        val m = onlyMulti(result)
+        assert(m.fields.map(_.path).toSet == Set("$.p", "$.q"))
+        val remaining = result.head.collect { case g: GpuVariantGet => g.path }
+        assert(remaining.toSet == Set("$.t", "$.f"))
+      }
+    }
+    assertOnlyPredicateAndTopLevel(GpuIf(GpuIsNull(p), t, f))
+    assertOnlyPredicateAndTopLevel(GpuCaseWhen(Seq((GpuIsNull(p), t)), Some(f)))
+    assertOnlyPredicateAndTopLevel(GpuCoalesce(Seq(p, t, f)))
+    // AND and OR evaluate their right side only on the rows the left side leaves open.
+    Seq[(Expression, Expression) => Expression](GpuAnd(_, _), GpuOr(_, _)).foreach { op =>
+      val result = combine(Seq(op(GpuIsNull(p), GpuIsNull(t)), q))
+      val m = onlyMulti(result)
+      assert(m.fields.map(_.path).toSet == Set("$.p", "$.q"))
+      assert(result.head.collect { case g: GpuVariantGet => g.path } == Seq("$.t"))
+    }
+
+    // An extraction that also runs unconditionally is combined everywhere it appears.
+    val result = combine(Seq(GpuIf(GpuIsNull(p), t, f), t))
+    val m = onlyMulti(result)
+    assert(m.fields.map(_.path).toSet == Set("$.p", "$.t"))
+    assert(result.head.collect { case g: GpuVariantGet => g.path } == Seq("$.f"))
+  }
+
+  test("the kill switch and a missing multi-path API leave the expressions unchanged") {
+    val exprs = Seq(Field("$.a", IntegerType).gpu(v), Field("$.b", StringType).gpu(v))
+    val off = new SQLConf
+    off.setConfString(RapidsConf.ENABLE_COMBINED_EXPR_PREFIX + "GpuVariantGet", "false")
+    assert(combine(exprs, off) == exprs)
+    GpuVariantGet.multiFieldCudfAvailableOverride = Some(false)
+    try {
+      assert(combine(exprs) == exprs)
+    } finally {
+      GpuVariantGet.multiFieldCudfAvailableOverride = None
+    }
+    assert(multis(combine(exprs)).length == 1)
+  }
+
+  test("tiered projections with combining on and off give the same results") {
+    val exprs = fields.zipWithIndex.map { case (field, i) =>
+      GpuAlias(field.gpu(v), s"f$i")()
+    }
+    def project(enabled: Boolean): Seq[Seq[Any]] = {
+      val conf = new SQLConf
+      conf.setConfString(RapidsConf.ENABLE_COMBINED_EXPR_PREFIX + "GpuVariantGet",
+        enabled.toString)
+      val tiered = GpuBindReferences.bindGpuReferencesTieredNoMetrics(exprs, AttributeSeq(Seq(v)),
+        conf)
+      val combined = tiered.exprTiers.flatten.flatMap(_.collect {
+        case m: GpuMultiVariantGet => m
+      })
+      assert(combined.nonEmpty == enabled)
+      withBatch(rows) { batch =>
+        withResource(tiered.project(batch)) { out =>
+          fields.indices.map { i =>
+            hostValues(out.column(i).asInstanceOf[GpuColumnVector].getBase, fields(i).dataType)
+          }
+        }
+      }
+    }
+    val expected = fields.map(sparkValues(rows, _))
+    assert(project(enabled = true) == expected)
+    assert(project(enabled = false) == expected)
+  }
+}

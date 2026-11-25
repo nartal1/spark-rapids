@@ -475,6 +475,15 @@ raises its error. Any row requiring the bridge sends the entire input batch thro
 evaluation, even when the surrounding plan contains `GpuVariantGet`. Temporary extraction and
 decoding columns are released before CPU conversion.
 
+Unconditional `try_variant_get` expressions over the same input within one operator are
+combined into one GPU extraction, and the extractions that need the bridge for a batch are
+evaluated together in one CPU pass, row by row, while the others stay on the GPU. Results are
+the same as without combining. When several fields fail on different rows, the error raised can
+differ from the one separate evaluation raises: combined evaluation raises the error of the
+earliest failing row, as Spark does, unless two fields fail on the same row. Set
+`spark.rapids.sql.expression.combined.GpuVariantGet=false` to evaluate each expression
+separately.
+
 Native decimal decoding truncates during rescaling, so GPU conversion uses a decimal128
 intermediate with precision 38 and scale `min(targetScale + 1, 38)` to preserve rounding.
 Values outside that intermediate range fall back even if the final target could hold them;
