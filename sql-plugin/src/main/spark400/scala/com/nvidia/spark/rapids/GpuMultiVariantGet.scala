@@ -268,7 +268,7 @@ private[rapids] object GpuVariantMultiExtraction {
           val columns = fields.indices.map { i =>
             Option[ColumnView](decoded(i)).getOrElse(cpuChildren(uncovered.indexOf(i)))
           }
-          ColumnVector.makeStruct(rows, columns: _*)
+          NvtxRegistry.VARIANT_ASSEMBLE(ColumnVector.makeStruct(rows, columns: _*))
         }
       }
     }

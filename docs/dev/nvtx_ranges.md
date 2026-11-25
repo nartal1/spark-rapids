@@ -26,53 +26,56 @@ See [nvtx_profiling.md](https://nvidia.github.io/cudf-spark/docs/dev/nvtx_profil
 Name | Description
 -----|-------------
 getMapSizesByExecId|Call to internal Spark API for retrieving size and location of shuffle map output blocks
-gpuKudoSerialize|Perform kudo serialization on the gpu
 agg reduce|Reduction aggregation for operations without grouping keys
-read python batch|Reading Python batch
+gpuKudoSerialize|Perform kudo serialization on the gpu
 join asymmetric fetch|Asymmetric join data fetch
-agg post-process|Post-processing step for aggregation, including casting and struct decomposition
+read python batch|Reading Python batch
 project tier|Executing tiered projection operation
+agg post-process|Post-processing step for aggregation, including casting and struct decomposition
 first stream batch|Processing first stream batch
 agg repartition|Repartitioning data for aggregation
+variant decode|Decoding one extracted Variant field to its target type, including its coverage check
+variant assemble|Assembling combined Variant fields into the struct that carries them
 DoubleBatchedWindow_PRE|Pre-processing for double-batched window operation
 GpuGenerate project split|Splitting projection in generate operation
-parquet parse filter footer|Parsing and filtering Parquet footer by range
 Compile ASTs|Compiling abstract syntax trees for expression evaluation
+parquet parse filter footer|Parsing and filtering Parquet footer by range
 parquet filter blocks|Filtering Parquet row group blocks based on predicates
 TOP N|Computing top N rows
 zstd post process|Post-processing ZSTD compressed data
-split input batch|Splitting input batch for sorting
 update tracking mask|Updating tracking mask for join operation
-hash partition slice|Slicing partitioned table into individual partitions
+split input batch|Splitting input batch for sorting
 probe right|Probing the right side of a join input iterator to get the data size for preparing the join
-DeserializeBatch|Deserializing broadcast batch
+hash partition slice|Slicing partitioned table into individual partitions
 Serialize Row Only Batch|Serializing row-only batch
-alloc output bufs|Allocating output buffers for compression
+DeserializeBatch|Deserializing broadcast batch
 existence join scatter map|Creating scatter map for existence join
+alloc output bufs|Allocating output buffers for compression
 Transport copy buffer|Copying buffer for Rapids shuffle transport
 hash partition|Partitioning data based on hash values
 fetch join stream|IO time on the stream side data for the following join
-Sample Exec|Sampling rows from data
 shuffled join stream|GpuShuffledHashJoinExec op is preparing build batches for join
+Sample Exec|Sampling rows from data
 cartesian product deserialize|Deserializing batch from cartesian product operation
+Acquire GPU|Time waiting for GPU semaphore to be acquired
+Release GPU|Releasing the GPU semaphore
 doHandleMeta|Processing metadata handling
 sort lower boundaries|Computing lower boundaries for sort operation
-Release GPU|Releasing the GPU semaphore
-Acquire GPU|Time waiting for GPU semaphore to be acquired
 RapidsCachingReader.read|Reading shuffle data from cache or remote transport
 computeAggregate|Computing aggregation on input batch
-concat pending|Concatenating pending batches
 RepartitionAggregateIterator.next|Fetching next batch from repartition aggregate iterator
+concat pending|Concatenating pending batches
 copy compressed buffers|Copying compressed buffer data
 hash table build|Building reusable cuDF hash state for a join
 GpuCoalesceBatches: collect|GPU combining of small batches post-kernel processing
 Round robin partition|Partitioning data using round-robin strategy
-Sub-join part|Hash partitioning for sub-join operation
 write python batch|Writing Python batch
+Sub-join part|Hash partitioning for sub-join operation
+variant extract|Extracting the raw values of one or more Variant paths in one cuDF call
 get map|Getting join map
 GpuPartitioner|GPU partitioner operation
-Sort next output batch|Fetching next sorted output batch
 existence join batch|Processing batch for existence join
+Sort next output batch|Fetching next sorted output batch
 HybridScan filter dict|Pruning row groups using dictionary pages
 TOP N Offset|Computing top N rows with offset
 sort_order|Computing sort order for data
@@ -85,58 +88,59 @@ interleaveBits|Interleaving bits for Z-order
 sort to unsafe row|Converting sorted data to unsafe row format
 window|Computing window function results
 cartesian product serialize|Serializing batch for cartesian product operation
-Buffer file split|Buffering file split for reading
 broadcast join stream|time it takes to materialize a broadcast batch on the host
+Buffer file split|Buffering file split for reading
 GpuJsonToStructs|Converting JSON to structs
 Buffer Callback|Processing buffer callback
 concatenateBatches|Concatenating multiple batches into one
-avro buffer file split|Splitting Avro file into buffer chunks for reading
 parquet buffer file split|Splitting Parquet file into buffer chunks for reading
 gpuKudoSliceBuffers|slice kudo serialized buffers on host into partitions
+avro buffer file split|Splitting Avro file into buffer chunks for reading
 merge sort|Merge sorting multiple sorted batches
-Parquet readBatch|Reading Parquet batch
-GPU file format write|Writing batch of data to file format on GPU
 get final batch|Getting final batch from join operation
+GPU file format write|Writing batch of data to file format on GPU
+Parquet readBatch|Reading Parquet batch
 ORC decode|Decoding ORC data to columnar format
 Round robin partition slice|Slicing data for round-robin partitioning
 BATCH RECEIVED|Processing received shuffle batch
+variant CPU bridge|Evaluating the Variant fields of a batch that need Spark's semantics on the CPU
 parquet read filtered footer|Reading filtered Parquet footer with selected row groups
 sort|Sorting columnar data
-ColumnarToRow: batch|Converting columnar batch to row format
 Avro readBatch|Reading Avro batch
+ColumnarToRow: batch|Converting columnar batch to row format
 Shuffle Concat CPU|Concatenating shuffle data on CPU
 ColumnarToRow: fetch|Fetching data during columnar to row conversion
 PartitionD2H|Copying partition data from device to host
 HIVE decode|Decoding Hive table data
 device spill|Spilling data from device memory to host
-parquet read footer|Reading and parsing complete Parquet footer
-CommitShuffle|After all temporary shuffle writes are done, produce a single file (shuffle_[map_id]_0) in the commit phase
 agg pre-process|Pre-processing step for aggregation before calling cuDF aggregate, including casting and struct creation
+CommitShuffle|After all temporary shuffle writes are done, produce a single file (shuffle_[map_id]_0) in the commit phase
+parquet read footer|Reading and parsing complete Parquet footer
 ProjectExec|Executing projection operation on columnar batch
 Columnar batch serialize row only|Serializing row-only batch (no GPU data)
-disk spill|Spilling data from host memory to disk
-Async Shuffle Buffer|Asynchronous shuffle buffering operation
 Compile AST JIT|Compiling an AST expression for JIT evaluation
-CSV decode|Decoding CSV data
-get batch|Getting join batch
-Spark Task|Spark task execution range for stage and task tracking
+Async Shuffle Buffer|Asynchronous shuffle buffering operation
+disk spill|Spilling data from host memory to disk
 reduction merge m2|Merging M2 values during variance/stddev reduction
+Spark Task|Spark task execution range for stage and task tracking
+get batch|Getting join batch
+CSV decode|Decoding CSV data
 HILBERT INDEX|Computing Hilbert index
 ParallelDeserializerIterator.next|Calling next on the MT shuffle reader iterator
 Bring back to host|Copying GPU data back to host memory
 HybridScan output filter|Applying the pushed filter to a hybrid scan read's decoded table
 limit and offset|Applying limit and offset to data
 Parquet decode|Decoding Parquet data to columnar format
-HybridScan filter stats|Pruning row groups using row group statistics
 generate estimate repetition|Estimating repetition count for generate operation
-Read Header|Reading serialized batch header
+HybridScan filter stats|Pruning row groups using row group statistics
 random expr|Generating random values in expression evaluation
+Read Header|Reading serialized batch header
 queueFetched|MT shuffle manager is using the RapidsShuffleBlockFetcherIterator to queue the next set of fetched results
 generate get row byte count|Computing byte count for generated rows
 single build batch concat|Concatenating batches for single build batch
-sort copy boundaries|Copying boundary data for sort operation
-WaitingForWrites|Rapids Shuffle Manager (multi threaded) is waiting for any queued writes to finish before finalizing the map output writer
 Project AST|Applying AST-based projection to batch
+WaitingForWrites|Rapids Shuffle Manager (multi threaded) is waiting for any queued writes to finish before finalizing the map output writer
+sort copy boundaries|Copying boundary data for sort operation
 ORC readBatches|Reading ORC batches
 HybridScan materialize|Materializing a table from column chunk data
 Shuffle Transfer Request|Handling shuffle data transfer request
@@ -145,40 +149,40 @@ orc buffer file split|Splitting ORC file into buffer chunks for reading
 parquet clip schema|Clipping Parquet schema to required columns
 HybridScan read footer|Reading Parquet footer bytes for a hybrid scan read
 AbstractGpuCoalesceIterator|Default range for a code path in the AbstractGpuCoalesceIterator for an op which is not explicitly documented in its own range
-Client.fetch|Fetching data from shuffle server
 Columnar batch serialize|Serializing columnar batch for shuffle or storage
+Client.fetch|Fetching data from shuffle server
 Read Batch|Reading serialized batch data
-sliceInternalOnGpu|Slicing partition data on GPU
 file format readBatch|Reading batch of data from file format (Parquet/ORC/Avro/CSV/JSON)
+sliceInternalOnGpu|Slicing partition data on GPU
 batch decompress|Decompressing batch data
-broadcast|Broadcasting data to executors
-HostColumnarToGpu concat|Concatenating batches in HostColumnarToGpu
 ThreadedWriter.write|Rapids Shuffle Manager (multi threaded) writing
+HostColumnarToGpu concat|Concatenating batches in HostColumnarToGpu
+broadcast|Broadcasting data to executors
 ThreadedReader.read|Rapids Shuffle Manager (multi threaded) reading
 RapidsShuffleIterator.next|Fetching next batch from Rapids shuffle iterator
 post-process|Post-processing aggregation results
 json convert datetime|Converting JSON datetime types to Spark datetime types
 Buffer file split text|Buffering text file split
-agg groupby|Group-by aggregation using cuDF groupBy operation
 gpuKudoCopyToHost|copy gpu kudo serialized outputs back to the host
+agg groupby|Group-by aggregation using cuDF groupBy operation
 RapidsShuffleIterator.gotBatch|Processing batch received from Rapids shuffle
 RapidsShuffleIterator prep|Preparing shuffle iterator with cached and remote blocks
 JSON decode|Decoding JSON data
 Handle Meta Request|Handling metadata request on shuffle server
 filter batch|Filtering rows from a columnar batch
 shuffle fetch first batch|Fetching first batch in shuffle coalesce operation
-windowExec|Executing window operation on batch
 HybridScan parse footer|Parsing the Parquet footer in the hybrid scan reader
+windowExec|Executing window operation on batch
 build join table|Materializing broadcast build-side data for a join
 join first stream batch|Fetching and processing first batch from stream side of join
 HybridScan get byte ranges|Planning the column chunk byte ranges a hybrid scan read needs
-GpuGenerateIterator|Iterating through generated data
 finalize agg|Finalizing aggregation results
+GpuGenerateIterator|Iterating through generated data
 DoubleBatchedWindow_POST|Post-processing for double-batched window operation
 broadcast build|Building broadcast data structure
 getBroadcastBatch|Getting broadcast batch
-hash join build|IO time on the build side data for the following join
 row to columnar|Converting row-based data to columnar format
+hash join build|IO time on the build side data for the following join
 SerializeBatch|Serializing broadcast batch
 build batch: collect|Perform a join where the build side fits in a single GPU batch
 probe left|Probing the left side of a join input iterator to get the data size for preparing the join
@@ -189,30 +193,32 @@ Serialize Batch|Serializing columnar batch
 json convert table|Converting JSON table to desired schema type
 RapidsCachingWriter.close|Closing Rapids caching writer and finalizing shuffle output
 GpuRange|Generating range of values on GPU
-Calculate part|Calculating hash partition assignments
 RunningWindow|Computing running window aggregation
+Calculate part|Calculating hash partition assignments
 GpuGenerateExec|Executing generate operation on GPU
 Join gather|Gathering join results
 parquet get blocks with filter|Retrieving Parquet blocks after applying filters
 dynamic sort heuristic|Applying dynamic sort heuristic for aggregation
 Project AST JIT|Applying JIT-compiled AST projection to batch
-shuffle concat load batch|Concatenating and loading batch in shuffle operation
 parquet read footer bytes|Reading raw footer bytes from Parquet file
-HybridScan read data|Reading column chunk byte ranges into host memory
+shuffle concat load batch|Concatenating and loading batch in shuffle operation
 spill batch|Spilling join batch
-Fast Sample Exec|Fast sampling rows from data
+HybridScan read data|Reading column chunk byte ranges into host memory
 partition for join|Hash partitioning data for join operation
 BatchWait|Rapids Shuffle Manager (multi threaded) reader blocked waiting for batches to finish decoding
+Fast Sample Exec|Fast sampling rows from data
 lz4 post process|Post-processing LZ4 compressed data
 GpuCoalesceBatches concat|Concatenating batches in GpuCoalesceBatches
 full hash join gather map|Gathering full hash join results
-readNConcat|Reading and concatenating N batches
-RapidsCachingWriter.write|Rapids Shuffle Manager (ucx) writing
 hash join gather map|Gathering hash join results using gather map
+RapidsCachingWriter.write|Rapids Shuffle Manager (ucx) writing
+readNConcat|Reading and concatenating N batches
 calc gather size|Calculating gather operation size
 sliceInternalOnCpu|Slicing partition data on CPU
+variant prefix probe|Checking a Variant root or path prefix for primitive type IDs that Spark does not recognize
 broadcast manifest batch|Creating broadcast manifest batch
 batch compress|Compressing batch data
-ExpandExec projections|Projecting expand operation on batch
 HostDeserializeBatch|Deserializing batch on host
+ExpandExec projections|Projecting expand operation on batch
 RapidsCachingReader read local|Reading shuffle blocks from local cache
+variant coverage|Deciding whether a decoded Variant field needs Spark's CPU semantics for any row
