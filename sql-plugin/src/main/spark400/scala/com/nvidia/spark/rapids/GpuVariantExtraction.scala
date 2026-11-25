@@ -85,6 +85,32 @@ private[rapids] object GpuVariantExtraction {
     }
   }
 
+  /**
+   * The required APIs plus the fused typed extraction: a static
+   * `extractTypedVariantFields(ColumnView, String[], DType[], boolean[], long, boolean)` returning
+   * one result per path, results that carry their status counts (`getStatusCounts()`), and the
+   * `UNKNOWN_TYPE` status that a path step through a masked primitive type ID reports.
+   */
+  def hasTypedExtractionApis(loadClass: String => Class[_]): Boolean = {
+    hasRequiredApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val result = loadClass("ai.rapids.cudf.VariantOperationResult")
+        val status = loadClass("ai.rapids.cudf.VariantOperationStatus")
+        val extract = utils.getMethod("extractTypedVariantFields", classOf[ColumnView],
+          classOf[Array[String]], classOf[Array[DType]], classOf[Array[Boolean]],
+          java.lang.Long.TYPE, java.lang.Boolean.TYPE)
+        extract.getReturnType == java.lang.reflect.Array.newInstance(result, 0).getClass &&
+          Modifier.isStatic(extract.getModifiers) &&
+          result.getMethod("getStatusCounts").getReturnType == classOf[Array[Long]] &&
+          status.getField("UNKNOWN_TYPE").getType == status
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: NoSuchFieldException |
+            _: LinkageError => false
+      }
+    }
+  }
+
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
       val utils = loadClass("ai.rapids.cudf.VariantUtils")
@@ -149,6 +175,10 @@ private[rapids] object GpuVariantExtraction {
       headerCheck = Some(invalid)
       invalid
     }
+
+    /** See `Extraction.failsVariantConstructor`. */
+    def failsVariantConstructor(path: String, sizeLimit: Long): Boolean =
+      exceedsSizeLimit(sizeLimit) || (!path.startsWith("$.") && hasInvalidMetadataHeader)
 
     // Rows under a SQL-null parent can carry any bytes, so the root is read through a view with
     // the parent's validity.
@@ -219,10 +249,8 @@ private[rapids] object GpuVariantExtraction {
      * SQL-null parent are ignored by the header check; the size check may count them, which only
      * costs a fallback. Both checks depend only on the input, so they run once per batch.
      */
-    def failsVariantConstructor(sizeLimit: Long = SparkVariantSizeLimit): Boolean = {
-      checks.exceedsSizeLimit(sizeLimit) ||
-        (!path.startsWith("$.") && checks.hasInvalidMetadataHeader)
-    }
+    def failsVariantConstructor(sizeLimit: Long = SparkVariantSizeLimit): Boolean =
+      checks.failsVariantConstructor(path, sizeLimit)
 
     /**
      * Returns true when a row may have reported MISSING_PATH because a path step met a primitive
@@ -247,6 +275,72 @@ private[rapids] object GpuVariantExtraction {
           checks.rootHasUnrecognizedPrimitive(unrecognizedIds) ||
             checks.anyPrefixHasUnrecognizedPrimitive(prefixes, unrecognizedIds)
       })
+    }
+  }
+
+  /**
+   * One path of a fused extraction and the cuDF type it is decoded to. `anyWidthInteger` decodes
+   * every encoded integer width into a signed integer target, as `castVariantIntegerWithStatus`
+   * does, with OVERFLOW for a value that does not fit.
+   */
+  case class TypedTarget(path: String, dtype: DType, anyWidthInteger: Boolean)
+
+  /**
+   * The typed result of one path of a fused extraction, with the input it was computed from and
+   * the checks shared by every extraction from that input. The value is decoded already, and its
+   * final status counts came back with it, so deciding coverage needs no device access beyond the
+   * input checks.
+   */
+  final class TypedExtraction private[GpuVariantExtraction] (
+      result: VariantOperationResult,
+      cudfVariant: ColumnView,
+      val target: TypedTarget,
+      private[rapids] val checks: BatchChecks) {
+    def path: String = target.path
+    def getValue: ColumnVector = result.getValue
+    def rowCount: Long = cudfVariant.getRowCount
+    def parentNullCount: Long = cudfVariant.getNullCount
+
+    /** The number of rows with each final status, indexed by the status's native ID. */
+    def statusCounts: Array[Long] = result.getStatusCounts
+
+    /** See `Extraction.failsVariantConstructor`. */
+    def failsVariantConstructor(sizeLimit: Long = SparkVariantSizeLimit): Boolean =
+      checks.failsVariantConstructor(path, sizeLimit)
+  }
+
+  /**
+   * One batch's normalized Variant view and the checks that every extraction from it shares,
+   * whether raw or typed. Valid only inside `withExtractionScope`.
+   */
+  final class ExtractionScope private[GpuVariantExtraction] (cudfVariant: ColumnView) {
+    private[rapids] val checks = new BatchChecks(cudfVariant)
+
+    /** See `withRawExtractionCalls`. */
+    def rawCalls(calls: Seq[Seq[String]])(f: Extraction => Unit): Unit = {
+      require(calls.forall(_.nonEmpty), "every extraction call needs at least one path")
+      calls.foreach { chunk =>
+        consumeEach(extract(cudfVariant, chunk)) { (result, i) =>
+          f(new Extraction(result, cudfVariant, chunk(i), checks))
+        }
+      }
+    }
+
+    /**
+     * Extracts and decodes the targets with one fused native call per element of `calls`,
+     * calling `f` once per target in order. Each result is borrowed only for its callback, which
+     * must retain any column it keeps. A path step through a primitive whose type ID has its bit
+     * set in `unknownTypeMask` reports UNKNOWN_TYPE instead of MISSING_PATH.
+     */
+    def typedCalls(
+        calls: Seq[Seq[TypedTarget]],
+        unknownTypeMask: Long)(f: TypedExtraction => Unit): Unit = {
+      require(calls.forall(_.nonEmpty), "every extraction call needs at least one path")
+      calls.foreach { chunk =>
+        consumeEach(extractTyped(cudfVariant, chunk, unknownTypeMask)) { (result, i) =>
+          f(new TypedExtraction(result, cudfVariant, chunk(i), checks))
+        }
+      }
     }
   }
 
@@ -320,14 +414,27 @@ private[rapids] object GpuVariantExtraction {
    */
   def withRawExtractionCalls(
       variantStruct: ColumnView,
-      calls: Seq[Seq[String]])(f: Extraction => Unit): Unit = {
-    require(calls.forall(_.nonEmpty), "every extraction call needs at least one path")
+      calls: Seq[Seq[String]])(f: Extraction => Unit): Unit =
+    withExtractionScope(variantStruct)(_.rawCalls(calls)(f))
+
+  /**
+   * Runs `f` over one batch's normalized Variant view, through which raw and typed extractions
+   * from the batch share their checks. Callers check `supportsLayout` first.
+   */
+  def withExtractionScope[T](variantStruct: ColumnView)(f: ExtractionScope => T): T =
+    withCudfVariantView(variantStruct)(cudfVariant => f(new ExtractionScope(cudfVariant)))
+
+  /**
+   * Extracts and decodes one path with the fused API. The callback borrows the result; retain any
+   * returned column before this scope closes. Callers check `supportsLayout` first.
+   */
+  def withTypedExtraction[T](
+      variantStruct: ColumnView,
+      target: TypedTarget,
+      unknownTypeMask: Long)(f: TypedExtraction => T): T = {
     withCudfVariantView(variantStruct) { cudfVariant =>
-      val checks = new BatchChecks(cudfVariant)
-      calls.foreach { chunk =>
-        consumeEach(extract(cudfVariant, chunk)) { (result, i) =>
-          f(new Extraction(result, cudfVariant, chunk(i), checks))
-        }
+      withResource(extractTyped(cudfVariant, Seq(target), unknownTypeMask).head) { result =>
+        f(new TypedExtraction(result, cudfVariant, target, new BatchChecks(cudfVariant)))
       }
     }
   }
@@ -340,6 +447,19 @@ private[rapids] object GpuVariantExtraction {
         case _ => VariantUtils.getVariantFieldValuesWithStatus(cudfVariant, paths.toArray)
       }
     }
+
+  /**
+   * One owning typed result per target, with its status counts and without a status column,
+   * from one native call.
+   */
+  private def extractTyped(
+      cudfVariant: ColumnView,
+      targets: Seq[TypedTarget],
+      unknownTypeMask: Long): Array[VariantOperationResult] = NvtxRegistry.VARIANT_EXTRACT {
+    VariantUtils.extractTypedVariantFields(cudfVariant, targets.map(_.path).toArray,
+      targets.map(_.dtype).toArray, targets.map(_.anyWidthInteger).toArray, unknownTypeMask,
+      false)
+  }
 
   /**
    * Passes each result to `f` in order and closes it as soon as `f` returns. Every result is

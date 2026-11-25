@@ -129,17 +129,66 @@ class GpuVariantGetSuite extends AnyFunSuite {
     }
   }
 
-  /** Checks the GPU result and returns Some, or returns None when the batch fell back. */
+  /**
+   * Checks the GPU result and returns Some, or returns None when the batch fell back. The fused
+   * extraction, where the target has one, must fall back exactly when the raw extraction does
+   * and otherwise return the same values.
+   */
   private def decodeOrFallback(variant: ColumnView, dt: DataType, path: String = "$.id")(
       check: HostColumnVector => Unit): Option[Unit] = {
-    GpuVariantExtraction.withRawExtraction(variant, path) { raw =>
+    val raw = GpuVariantExtraction.withRawExtraction(variant, path) { raw =>
       var calls = 0
       withResource(decode(raw, dt) {
         calls += 1
         ColumnVector.fromBoxedInts(Seq.fill(variant.getRowCount.toInt)(
           null.asInstanceOf[java.lang.Integer]): _*)
       }) { result =>
-        if (calls == 0) Some(withResource(result.copyToHost())(check)) else None
+        if (calls == 0) {
+          Some(withResource(result.copyToHost()) { host =>
+            check(host)
+            hostRows(host)
+          })
+        } else {
+          None
+        }
+      }
+    }
+    GpuVariantGet.typedTarget(path, dt).foreach { target =>
+      withClue(s"fused $path as $dt") {
+        assert(typedOrFallback(variant, target) == raw)
+      }
+    }
+    raw.map(_ => ())
+  }
+
+  /** The fused extraction's values, or None when it falls back. */
+  private def typedOrFallback(
+      variant: ColumnView,
+      target: GpuVariantExtraction.TypedTarget,
+      unknownTypeMask: Long = GpuVariantGet.UnrecognizedPrimitiveTypeMask): Option[Seq[Any]] = {
+    GpuVariantExtraction.withTypedExtraction(variant, target, unknownTypeMask)(
+      GpuVariantGet.decodeTypedField).map { result =>
+      withResource(result)(r => withResource(r.copyToHost())(hostRows))
+    }
+  }
+
+  private def hostRows(host: HostColumnVector): Seq[Any] = {
+    (0 until host.getRowCount.toInt).map { i =>
+      if (host.isNull(i)) {
+        null
+      } else {
+        host.getType match {
+          case DType.BOOL8 => host.getBoolean(i)
+          case DType.INT8 => host.getByte(i)
+          case DType.INT16 => host.getShort(i)
+          case DType.INT32 => host.getInt(i)
+          case DType.INT64 => host.getLong(i)
+          case DType.FLOAT32 => host.getFloat(i)
+          case DType.FLOAT64 => host.getDouble(i)
+          case DType.STRING => host.getJavaString(i)
+          case t if t.isDecimalType => host.getBigDecimal(i)
+          case other => fail(s"unexpected type $other")
+        }
       }
     }
   }
@@ -258,6 +307,25 @@ class GpuVariantGetSuite extends AnyFunSuite {
     }
   }
 
+  private def decodeIntegersTyped(variant: ColumnView, dt: DataType)
+      : Option[(DType, Seq[Option[Long]])] = {
+    GpuVariantExtraction.withTypedExtraction(variant, GpuVariantGet.typedTarget("$.id", dt).get,
+        GpuVariantGet.UnrecognizedPrimitiveTypeMask)(GpuVariantGet.decodeTypedField).map {
+      result =>
+        withResource(result) { _ =>
+          withResource(result.copyToHost()) { host =>
+            (host.getType, hostRows(host).map(v => Option(v).map {
+              case b: java.lang.Byte => b.longValue
+              case s: java.lang.Short => s.longValue
+              case i: java.lang.Integer => i.longValue
+              case l: java.lang.Long => l.longValue
+              case other => fail(s"unexpected value $other")
+            }))
+          }
+        }
+    }
+  }
+
   test("the one-call integer decode matches the per-width decode for every target") {
     // The cuDF on the test classpath has to provide it, or this would compare the old path with
     // itself.
@@ -278,6 +346,7 @@ class GpuVariantGetSuite extends AnyFunSuite {
             val perWidth = decodeIntegers(nullable, dt, native = false)
             assert(native.isDefined)
             assert(native == perWidth)
+            assert(decodeIntegersTyped(nullable, dt) == native)
           }
         }
       }
@@ -294,8 +363,9 @@ class GpuVariantGetSuite extends AnyFunSuite {
       withVariant(rows) { variant =>
         Seq(ByteType, IntegerType, LongType).foreach { dt =>
           withClue(s"$name $dt") {
-            assert(decodeIntegers(variant, dt, native = true) ==
-              decodeIntegers(variant, dt, native = false))
+            val native = decodeIntegers(variant, dt, native = true)
+            assert(native == decodeIntegers(variant, dt, native = false))
+            assert(decodeIntegersTyped(variant, dt) == native)
           }
         }
       }
@@ -588,6 +658,104 @@ class GpuVariantGetSuite extends AnyFunSuite {
         assert(raw.hasUnrecognizedPrimitiveStep(Seq(20)))
         assert(!raw.hasUnrecognizedPrimitiveStep(Seq(16, 21)))
         assert(!raw.hasUnrecognizedPrimitiveStep(Seq.empty))
+      }
+    }
+  }
+
+  test("the fused extraction reports UNKNOWN_TYPE where the raw one reports a missing path") {
+    def primitive(id: Int, payload: Int): Array[Byte] =
+      Array((id << 2).toByte) ++ new Array[Byte](payload)
+    def field(bytes: Array[Byte]): Array[Byte] =
+      Array[Byte](2, 1, 0, 0, bytes.length.toByte) ++ bytes
+    def element(bytes: Array[Byte]): Array[Byte] =
+      Array[Byte](3, 1, 0, bytes.length.toByte) ++ bytes
+    def statuses(variant: ColumnView, path: String, mask: Long): Seq[Long] = {
+      GpuVariantExtraction.withTypedExtraction(variant,
+          GpuVariantExtraction.TypedTarget(path, DType.INT32, anyWidthInteger = true), mask) {
+        typed => typed.statusCounts.toSeq
+      }
+    }
+    def rawStatus(variant: ColumnView, path: String): Int = {
+      GpuVariantExtraction.withRawExtraction(variant, path) { raw =>
+        withResource(raw.getStatus.copyToHost())(_.getByte(0).toInt)
+      }
+    }
+    val unknown = VariantOperationStatus.UNKNOWN_TYPE.getNativeId
+    val missing = VariantOperationStatus.MISSING_PATH.getNativeId
+    val mask17 = GpuVariantGet.typeIdMask(Seq(17))
+    // The root and each value a step is taken from are checked, but not the leaf.
+    Seq(primitive(17, 8) -> "$.id", primitive(17, 8) -> "$[0]",
+        field(primitive(17, 8)) -> "$.id.x", field(primitive(17, 8)) -> "$.id[0]",
+        element(primitive(17, 8)) -> "$[0][0]",
+        field(element(primitive(17, 8))) -> "$.id[0].id").foreach { case (bytes, path) =>
+      withClue(path) {
+        withVariant(Seq(bytes)) { variant =>
+          assert(rawStatus(variant, path) == missing)
+          val counts = statuses(variant, path, mask17)
+          assert(counts.length == VariantOperationStatus.values().length)
+          assert(counts(unknown) == 1 && counts(missing) == 0)
+          // Without the mask the step reads as missing, as in the raw extraction.
+          val unmasked = statuses(variant, path, 0L)
+          assert(unmasked(unknown) == 0 && unmasked(missing) == 1)
+          // Another ID in the mask leaves it missing.
+          assert(statuses(variant, path, GpuVariantGet.typeIdMask(Seq(18)))(missing) == 1)
+        }
+      }
+    }
+    // A leaf with a masked ID is decoded as usual: a type mismatch, not UNKNOWN_TYPE.
+    withVariant(Seq(field(primitive(17, 8)))) { variant =>
+      assert(statuses(variant, "$.id", mask17)(unknown) == 0)
+    }
+    // A build that rejects UUID (20) must fall back where this Spark does not, as the probe does.
+    val uuid = Array[Byte](0x50) ++ new Array[Byte](16)
+    withVariant(Seq(encodedValue, uuid, field(uuid))) { variant =>
+      val target = GpuVariantExtraction.TypedTarget("$.id.x", DType.INT32, true)
+      assert(typedOrFallback(variant, target).isDefined)
+      assert(typedOrFallback(variant, target, GpuVariantGet.typeIdMask(Seq(20))).isEmpty)
+      GpuVariantExtraction.withRawExtraction(variant, "$.id.x") { raw =>
+        assert(!raw.hasUnrecognizedPrimitiveStep)
+        assert(raw.hasUnrecognizedPrimitiveStep(Seq(20)))
+      }
+    }
+    // The mask is Spark's unrecognized IDs.
+    val mask = GpuVariantGet.UnrecognizedPrimitiveTypeMask
+    (0 until 64).foreach { id =>
+      assert(((mask >>> id) & 1) == 1 == GpuVariantGet.UnrecognizedPrimitiveTypeIds.contains(id))
+    }
+    assert(GpuVariantGet.typeIdMask(Seq(0, 63)) == (1L | Long.MinValue))
+    intercept[IllegalArgumentException](GpuVariantGet.typeIdMask(Seq(64)))
+  }
+
+  test("doColumnar gives the same results with and without the fused extraction") {
+    // Without the fused API, the expression takes the raw extraction.
+    val rows = Seq(encodedValue, emptyObject, variantNull, integerObject(300, 2),
+      integerObject(3000000000L, 8))
+    withVariant(rows) { variant =>
+      withParentNulls(variant, Set(1)) { nullable =>
+        withResource(nullable.copyToColumnVector()) { owned =>
+          withResource(new GpuColumnVector(VariantType, owned.incRefCount())) { input =>
+            Seq(ByteType, ShortType, IntegerType, LongType).foreach { dt =>
+              withClue(dt) {
+                val results = Seq(true, false).map { typed =>
+                  val previous = GpuVariantGet.typedExtractionCudfAvailableOverride
+                  GpuVariantGet.typedExtractionCudfAvailableOverride = Some(typed)
+                  try {
+                    withResource(GpuVariantGet(Literal(0), "$.id", dt, null).doColumnar(input)) {
+                      result => withResource(result.copyToHost())(hostRows)
+                    }
+                  } finally {
+                    GpuVariantGet.typedExtractionCudfAvailableOverride = previous
+                  }
+                }
+                assert(results.head == results(1))
+                // 1, 300 and 3000000000 where they fit; the rest overflow, are a Variant null
+                // or have a SQL-null parent.
+                val expected = Map(ByteType -> 1, ShortType -> 2, IntegerType -> 2, LongType -> 3)
+                assert(results.head.count(_ != null) == expected(dt))
+              }
+            }
+          }
+        }
       }
     }
   }

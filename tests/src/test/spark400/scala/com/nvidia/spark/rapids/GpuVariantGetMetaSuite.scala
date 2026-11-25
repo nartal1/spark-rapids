@@ -52,7 +52,8 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       thread.setContextClassLoader(new ClassLoader(null) {})
       val module = moduleClass.getField("MODULE$").get(null)
       Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
-          "isVariantMultiFieldCudfAvailable", "isVariantIntegerDecodeCudfAvailable").foreach {
+          "isVariantMultiFieldCudfAvailable", "isVariantIntegerDecodeCudfAvailable",
+          "isVariantTypedExtractionCudfAvailable").foreach {
           probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
@@ -179,6 +180,28 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!GpuVariantExtraction.hasIntegerDecodeApis(_ => throw new ClassNotFoundException))
     // The cuDF on the test classpath provides them.
     assert(GpuVariantExtraction.hasIntegerDecodeApis(loadClass))
+  }
+
+  test("the fused typed extraction must be static with its expected shape") {
+    def typed(utils: Class[_], result: Class[_] = classOf[Result],
+        status: Class[_] = classOf[Status]): Boolean =
+      fixtureApis(utils, result, status, GpuVariantExtraction.hasTypedExtractionApis)
+    assert(typed(classOf[TypedUtils]))
+    assert(!typed(classOf[Utils]))
+    Seq(classOf[WrongTypedReturnUtils], classOf[WrongTypedParametersUtils],
+      classOf[NonStaticTypedUtils], classOf[TypedWithoutPlainCastUtils]).foreach {
+      utils => withClue(utils.getSimpleName) { assert(!typed(utils)) }
+    }
+    // Results without status counts, and a status enum without UNKNOWN_TYPE, are rejected,
+    // although both satisfy the other APIs.
+    assert(fixtureApis(classOf[NoCountsUtils], classOf[NoCountsResult]))
+    assert(!typed(classOf[NoCountsUtils], classOf[NoCountsResult]))
+    assert(fixtureApis(status = classOf[MissingUnknownTypeStatus]))
+    assert(!typed(classOf[TypedUtils], status = classOf[MissingUnknownTypeStatus]))
+    assert(!GpuVariantExtraction.hasTypedExtractionApis(_ => throw new ClassNotFoundException))
+    assert(!GpuVariantExtraction.hasTypedExtractionApis(_ => throw new NoClassDefFoundError))
+    // The cuDF on the test classpath provides it.
+    assert(GpuVariantExtraction.hasTypedExtractionApis(loadClass))
   }
 
   test("a missing multi-path API tags nothing off the GPU and combines nothing") {
