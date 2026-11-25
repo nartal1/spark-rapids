@@ -153,7 +153,7 @@ private[rapids] object GpuVariantExtraction {
     // Rows under a SQL-null parent can carry any bytes, so the root is read through a view with
     // the parent's validity.
     def rootHasUnrecognizedPrimitive(unrecognizedIds: Seq[Int]): Boolean =
-      rootChecks.getOrElseUpdate(unrecognizedIds, {
+      rootChecks.getOrElseUpdate(unrecognizedIds, NvtxRegistry.VARIANT_PREFIX_PROBE {
         rootCheckRuns += 1
         withResource(cudfVariant.getChildColumnView(1)) { value =>
           withResource(value.getChildColumnView(0)) { bytes =>
@@ -180,7 +180,9 @@ private[rapids] object GpuVariantExtraction {
       }
     }
 
-    private def resolvePrefix(prefix: String, unrecognizedIds: Seq[Int]): Boolean = {
+    private def resolvePrefix(
+        prefix: String,
+        unrecognizedIds: Seq[Int]): Boolean = NvtxRegistry.VARIANT_PREFIX_PROBE {
       prefixesResolved += 1
       val unrecognized =
         withResource(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, prefix)) { step =>
@@ -294,7 +296,7 @@ private[rapids] object GpuVariantExtraction {
       variantStruct: ColumnView,
       path: String)(f: Extraction => T): T = {
     withCudfVariantView(variantStruct) { cudfVariant =>
-      withResource(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, path)) { result =>
+      withResource(extract(cudfVariant, Seq(path)).head) { result =>
         f(new Extraction(result, cudfVariant, path, new BatchChecks(cudfVariant)))
       }
     }
@@ -332,9 +334,11 @@ private[rapids] object GpuVariantExtraction {
 
   /** One owning result per path, from one native call. */
   private def extract(cudfVariant: ColumnView, paths: Seq[String]): Array[VariantOperationResult] =
-    paths match {
-      case Seq(path) => Array(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, path))
-      case _ => VariantUtils.getVariantFieldValuesWithStatus(cudfVariant, paths.toArray)
+    NvtxRegistry.VARIANT_EXTRACT {
+      paths match {
+        case Seq(path) => Array(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, path))
+        case _ => VariantUtils.getVariantFieldValuesWithStatus(cudfVariant, paths.toArray)
+      }
     }
 
   /**

@@ -227,7 +227,7 @@ object GpuVariantGet extends Logging {
    */
   private[rapids] def decodeVariantField(
       extraction: GpuVariantExtraction.Extraction,
-      dt: DataType): Option[ColumnVector] = {
+      dt: DataType): Option[ColumnVector] = NvtxRegistry.VARIANT_DECODE {
     def covered(decoded: ColumnView) = isCovered(extraction, decoded)
     dt match {
       case BooleanType => decodeExactType(extraction, DType.BOOL8, covered)
@@ -261,7 +261,7 @@ object GpuVariantGet extends Logging {
 
   private[rapids] def isCovered(
       extraction: GpuVariantExtraction.Extraction,
-      decoded: ColumnView): Boolean = {
+      decoded: ColumnView): Boolean = NvtxRegistry.VARIANT_COVERAGE {
     val rows = extraction.rowCount
     val parentNullCount = extraction.parentNullCount
     val rawNulls = extraction.getValue.getNullCount
@@ -310,7 +310,7 @@ object GpuVariantGet extends Logging {
       val rows = extraction.rowCount
       val parentNullCount = extraction.parentNullCount
       val allDecoded = value.getNullCount == parentNullCount
-      val covered =
+      val covered = NvtxRegistry.VARIANT_COVERAGE {
         (allDecoded || {
           val counts = VariantUtils.countVariantStatuses(decoded.getStatus)
           def count(s: VariantOperationStatus): Long = counts(s.getNativeId)
@@ -320,6 +320,7 @@ object GpuVariantGet extends Logging {
             (count(VariantOperationStatus.MISSING_PATH) == 0 ||
               !extraction.hasUnrecognizedPrimitiveStep)
         }) && (parentNullCount == rows || !extraction.failsVariantConstructor())
+      }
       if (covered) Some(value.incRefCount()) else None
     }
   }
@@ -394,7 +395,7 @@ object GpuVariantGet extends Logging {
 
   private[rapids] def evaluateOnCpu(
       input: GpuColumnVector,
-      fallbackBridge: GpuCpuBridgeExpression): ColumnVector = {
+      fallbackBridge: GpuCpuBridgeExpression): ColumnVector = NvtxRegistry.VARIANT_CPU_BRIDGE {
     val inputColumns = Array[org.apache.spark.sql.vectorized.ColumnVector](input.incRefCount())
     withResource(new ColumnarBatch(inputColumns, input.getBase.getRowCount.toInt)) { batch =>
       withResource(fallbackBridge.columnarEval(batch)) { result =>

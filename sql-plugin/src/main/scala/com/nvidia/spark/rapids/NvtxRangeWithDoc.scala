@@ -706,6 +706,26 @@ object NvtxRegistry {
   val GPU_RANGE: NvtxId = NvtxId("GpuRange", NvtxColor.DARK_GREEN,
     "Generating range of values on GPU")
 
+  // Variant extraction (try_variant_get)
+  val VARIANT_EXTRACT: NvtxId = NvtxId("variant extract", NvtxColor.DARK_GREEN,
+    "Extracting the raw values of one or more Variant paths in one cuDF call")
+
+  val VARIANT_DECODE: NvtxId = NvtxId("variant decode", NvtxColor.GREEN,
+    "Decoding one extracted Variant field to its target type, including its coverage check")
+
+  val VARIANT_COVERAGE: NvtxId = NvtxId("variant coverage", NvtxColor.YELLOW,
+    "Deciding whether a decoded Variant field needs Spark's CPU semantics for any row")
+
+  val VARIANT_PREFIX_PROBE: NvtxId = NvtxId("variant prefix probe", NvtxColor.ORANGE,
+    "Checking a Variant root or path prefix for primitive type IDs that Spark does not " +
+      "recognize")
+
+  val VARIANT_CPU_BRIDGE: NvtxId = NvtxId("variant CPU bridge", NvtxColor.RED,
+    "Evaluating the Variant fields of a batch that need Spark's semantics on the CPU")
+
+  val VARIANT_ASSEMBLE: NvtxId = NvtxId("variant assemble", NvtxColor.PURPLE,
+    "Assembling combined Variant fields into the struct that carries them")
+
   def init(): Unit = {
     register(ACQUIRE_GPU)
     register(RELEASE_GPU)
@@ -898,6 +918,12 @@ object NvtxRegistry {
     register(DISK_SPILL)
     register(DEVICE_SPILL)
     register(GPU_RANGE)
+    register(VARIANT_EXTRACT)
+    register(VARIANT_DECODE)
+    register(VARIANT_COVERAGE)
+    register(VARIANT_PREFIX_PROBE)
+    register(VARIANT_CPU_BRIDGE)
+    register(VARIANT_ASSEMBLE)
   }
 }
 
