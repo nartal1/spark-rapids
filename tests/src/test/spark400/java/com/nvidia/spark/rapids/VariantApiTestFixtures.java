@@ -65,6 +65,34 @@ public final class VariantApiTestFixtures {
     }
   }
 
+  public static class IntegerCastOnlyUtils extends Utils {
+    public static Result castVariantIntegerWithStatus(
+        ColumnView input, DType type, ColumnView priorStatus) {
+      return null;
+    }
+  }
+
+  public static class IntegerDecodeUtils extends IntegerCastOnlyUtils {
+    public static long[] countVariantStatuses(ColumnView status) { return null; }
+  }
+
+  public static class WrongIntegerCastReturnUtils extends Utils {
+    public static Object castVariantIntegerWithStatus(
+        ColumnView input, DType type, ColumnView priorStatus) {
+      return null;
+    }
+
+    public static long[] countVariantStatuses(ColumnView status) { return null; }
+  }
+
+  public static class WrongStatusCountReturnUtils extends IntegerCastOnlyUtils {
+    public static int[] countVariantStatuses(ColumnView status) { return null; }
+  }
+
+  public static class NonStaticStatusCountUtils extends IntegerCastOnlyUtils {
+    public long[] countVariantStatuses(ColumnView status) { return null; }
+  }
+
   public static class WrongMultiFieldReturnUtils extends Utils {
     public static Result getVariantFieldValuesWithStatus(ColumnView input, String[] paths) {
       return null;

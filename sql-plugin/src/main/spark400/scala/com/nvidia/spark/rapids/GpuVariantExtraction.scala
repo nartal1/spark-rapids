@@ -64,6 +64,27 @@ private[rapids] object GpuVariantExtraction {
     }
   }
 
+  /**
+   * The required APIs plus the integer decode that accepts every encoded width,
+   * `castVariantIntegerWithStatus(ColumnView, DType, ColumnView)`, and the one-pass status count,
+   * `countVariantStatuses(ColumnView)`, both static.
+   */
+  def hasIntegerDecodeApis(loadClass: String => Class[_]): Boolean = {
+    hasRequiredApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val result = loadClass("ai.rapids.cudf.VariantOperationResult")
+        val cast = utils.getMethod("castVariantIntegerWithStatus", classOf[ColumnView],
+          classOf[DType], classOf[ColumnView])
+        val count = utils.getMethod("countVariantStatuses", classOf[ColumnView])
+        cast.getReturnType == result && count.getReturnType == classOf[Array[Long]] &&
+          Seq(cast, count).forall(m => Modifier.isStatic(m.getModifiers))
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: LinkageError => false
+      }
+    }
+  }
+
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
       val utils = loadClass("ai.rapids.cudf.VariantUtils")
