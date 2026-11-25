@@ -148,10 +148,11 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
   /** An owning Variant column; a None row has a SQL-null parent over `hidden`. */
   private def variantColumn(
       input: Seq[Option[Array[Byte]]],
-      hidden: Array[Byte] = obj()): ColumnVector = {
+      hidden: Array[Byte] = obj(),
+      variantMetadata: Array[Byte] = metadata): ColumnVector = {
     val values = input.map(_.getOrElse(hidden))
     withResource(byteLists(values)) { value =>
-      withResource(byteLists(values.map(_ => metadata))) { meta =>
+      withResource(byteLists(values.map(_ => variantMetadata))) { meta =>
         val validity = input.zipWithIndex.map { case (row, i) =>
           row.map(_ => java.lang.Integer.valueOf(i)).orNull
         }
@@ -168,8 +169,9 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   private def withBatch[T](
       input: Seq[Option[Array[Byte]]],
-      hidden: Array[Byte] = obj())(f: ColumnarBatch => T): T = {
-    val column = new GpuColumnVector(VariantType, variantColumn(input, hidden))
+      hidden: Array[Byte] = obj(),
+      variantMetadata: Array[Byte] = metadata)(f: ColumnarBatch => T): T = {
+    val column = new GpuColumnVector(VariantType, variantColumn(input, hidden, variantMetadata))
     withResource(new ColumnarBatch(Array(column), input.length))(f)
   }
 
@@ -196,10 +198,13 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
-  private def sparkValues(input: Seq[Option[Array[Byte]]], field: Field): Seq[Any] = {
+  private def sparkValues(
+      input: Seq[Option[Array[Byte]]],
+      field: Field,
+      variantMetadata: Array[Byte] = metadata): Seq[Any] = {
     val cpu = field.cpu
     input.map { row =>
-      val value = cpu.eval(InternalRow(row.map(new VariantVal(_, metadata)).orNull))
+      val value = cpu.eval(InternalRow(row.map(new VariantVal(_, variantMetadata)).orNull))
       value match {
         case s: UTF8String => s.toString
         case d: Decimal => d.toJavaBigDecimal
@@ -221,13 +226,14 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
       input: Seq[Option[Array[Byte]]],
       fs: Seq[Field],
       expression: GpuMultiVariantGet,
-      hidden: Array[Byte] = obj()): Unit = {
-    withBatch(input, hidden) { batch =>
+      hidden: Array[Byte] = obj(),
+      variantMetadata: Array[Byte] = metadata): Unit = {
+    withBatch(input, hidden, variantMetadata) { batch =>
       withResource(expression.columnarEval(batch)) { result =>
         assert(result.getBase.getNumChildren == fs.length)
         fs.zipWithIndex.foreach { case (field, i) =>
           withClue(field) {
-            val expected = sparkValues(input, field)
+            val expected = sparkValues(input, field, variantMetadata)
             val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
               hostValues(child, field.dataType)
             }
@@ -548,9 +554,10 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
       decode: (GpuVariantExtraction.Extraction, DataType) => Option[ColumnVector] =
         GpuVariantGet.decodeVariantField,
       decodeTyped: GpuVariantExtraction.TypedExtraction => Option[ColumnVector] =
-        GpuVariantGet.decodeTypedField)(
+        GpuVariantGet.decodeTypedField,
+      variantMetadata: Array[Byte] = metadata)(
       onCpu: Seq[Int] => Unit): Seq[Seq[Any]] = {
-    withResource(variantColumn(input)) { variant =>
+    withResource(variantColumn(input, variantMetadata = variantMetadata)) { variant =>
       withResource(GpuVariantMultiExtraction.evaluate(variant,
           fs.map(f => (f.path, f.dataType)), 16, DefaultExtraBytes, decode,
           decodeTyped) { slots =>
@@ -715,6 +722,50 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     // Under a SQL-null parent the same bytes are hidden.
     assertMatchesSpark(Seq(rows.head, None), fields, multi(fields),
       hidden = Array.emptyByteArray)
+  }
+
+  test("object fields are looked up as Spark does, and only malformed lookups go to the CPU") {
+    // The customer probe layouts of NVIDIA/cudf-spark#25454: two INT8 fields, 7 and 8, with the
+    // given field ids, over the dictionary "aa", "id". Spark scans small objects slot by slot and
+    // takes the first match, so an id outside the dictionary is malformed only for the keys
+    // read after it, and unsorted ids find their key.
+    val aaId = Array[Byte](1, 2, 0, 2, 4, 'a'.toByte, 'a'.toByte, 'i'.toByte, 'd'.toByte)
+    def twoFields(first: Int, second: Int): Option[Array[Byte]] =
+      Some(Array[Byte](2, 2, first.toByte, second.toByte, 0, 2, 4, 12, 7, 12, 8))
+    val fs = Seq(Field("$.aa", LongType), Field("$.id", LongType), Field("$.z", LongType),
+      Field("$.id", IntegerType))
+    Seq(
+      ("unsorted ids", Seq(twoFields(1, 0), None, twoFields(0, 1)), Seq.empty[Int]),
+      ("invalid first id", Seq(twoFields(127, 1)), Seq(0, 1, 2, 3)),
+      ("invalid id after the match of $.aa", Seq(twoFields(0, 127)), Seq(1, 2, 3)),
+      ("one malformed row", Seq(twoFields(0, 1), twoFields(1, 0), twoFields(0, 127)),
+        Seq(1, 2, 3))
+    ).foreach { case (name, input, expectedCpu) =>
+      withClue(name) {
+        Seq(true, false).foreach { typed =>
+          withClue(s"fused=$typed") {
+            val cpuCalls = mutable.ArrayBuffer[Seq[Int]]()
+            val values = withTypedExtraction(typed) {
+              evaluateWithHook(input, fs, variantMetadata = aaId)(cpuCalls += _)
+            }
+            assert(cpuCalls.toSeq == Seq(expectedCpu).filter(_.nonEmpty))
+            fs.indices.filterNot(expectedCpu.contains).foreach { i =>
+              withClue(fs(i))(assert(values(i) == sparkValues(input, fs(i), aaId)))
+            }
+          }
+        }
+        if (expectedCpu.isEmpty) {
+          assertMatchesSpark(input, fs, multi(fs), variantMetadata = aaId)
+        } else {
+          // The CPU raises Spark's error for the combined projection.
+          withBatch(input, variantMetadata = aaId) { batch =>
+            val error = intercept[Exception](multi(fs).columnarEval(batch).close())
+            assert(error.getMessage.contains("MALFORMED_VARIANT"))
+          }
+        }
+      }
+    }
+    assert(sparkValues(Seq(twoFields(0, 127)), fs.head, aaId) == Seq(7L))
   }
 
   test("bridges are cached per set of fallen-back fields, up to a limit") {
