@@ -278,6 +278,63 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(planCalls(Seq("$.a", "$.ab"), 1000, big, 16, DefaultExtraBytes).length == 1)
   }
 
+  test("the default budget fits wide projections in one call at the default batch size") {
+    import GpuVariantMultiExtraction.planCalls
+    val wide = (0 until 64).map(i => s"$$.f$i")
+    val batchSize = 1L << 30
+    assert(planCalls(wide, 1L << 19, 1L << 28, 128, batchSize) == Seq(wide))
+    assert(planCalls(wide, 4L << 20, 1L << 30, 128, batchSize).map(_.length) ==
+      Seq(20, 20, 20, 4))
+    assert(planCalls((0 until 200).map(i => s"$$.f$i"), 1000, 0, 128, batchSize)
+      .map(_.length) == Seq(128, 72))
+  }
+
+  test("paths are ordered step by step so that siblings share a call") {
+    import GpuVariantMultiExtraction.{orderPaths, planCalls}
+    assert(orderPaths(Seq("$.b.x", "$.a", "$.c", "$.b.y", "$.a.z", "$.aZ", "$.a[0]")) ==
+      Seq("$.a", "$.a.z", "$.a[0]", "$.aZ", "$.b.x", "$.b.y", "$.c"))
+    val interleaved = Seq("$.a.x", "$.b.x", "$.a.y", "$.b.y", "$.a.z", "$.b.z")
+    assert(planCalls(orderPaths(interleaved), 100, 0, 3, DefaultExtraBytes) ==
+      Seq(Seq("$.a.x", "$.a.y", "$.a.z"), Seq("$.b.x", "$.b.y", "$.b.z")))
+  }
+
+  test("incremental call planning matches planning each call from scratch") {
+    import GpuVariantMultiExtraction.planCalls
+    def isPrefix(prefix: String, path: String): Boolean =
+      path.length > prefix.length && path.startsWith(prefix) &&
+        (path.charAt(prefix.length) == '.' || path.charAt(prefix.length) == '[')
+    // The planner as first written, which recomputes a call's nesting for every path.
+    def reference(paths: Seq[String], rows: Long, valueBytes: Long, maxPaths: Int,
+        maxBytes: Long): Seq[Seq[String]] = {
+      def extraBytes(call: Seq[String]): Long = {
+        val nesting = call.map(p => call.count(isPrefix(_, p))).max
+        13L * rows * (call.length - 1) + valueBytes * nesting
+      }
+      paths.foldLeft(Vector.empty[Vector[String]]) { (calls, path) =>
+        calls.lastOption.map(_ :+ path) match {
+          case Some(next) if next.length <= maxPaths && extraBytes(next) <= maxBytes =>
+            calls.init :+ next
+          case _ => calls :+ Vector(path)
+        }
+      }
+    }
+    val random = new scala.util.Random(42)
+    val steps = Seq(".a", ".b", ".c", "[0]", "[1]")
+    (0 until 200).foreach { _ =>
+      val paths = Seq.fill(1 + random.nextInt(20)) {
+        "$" + Seq.fill(1 + random.nextInt(4))(steps(random.nextInt(steps.length))).mkString
+      }.distinct
+      val rows = random.nextInt(1000).toLong
+      val valueBytes = random.nextInt(100000).toLong
+      val maxPaths = 1 + random.nextInt(8)
+      val maxBytes = random.nextInt(400000).toLong
+      withClue((paths, rows, valueBytes, maxPaths, maxBytes)) {
+        assert(planCalls(paths, rows, valueBytes, maxPaths, maxBytes) ==
+          reference(paths, rows, valueBytes, maxPaths, maxBytes))
+      }
+    }
+  }
+
   test("all SQL-null parents, an empty batch and a sliced input stay equivalent") {
     assertMatchesSpark(Seq(None, None), fields, multi(fields))
     assertMatchesSpark(Seq.empty, fields, multi(fields))
@@ -638,6 +695,23 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
       Field("$.c", StringType).gpu(w)))
     assert(multis(two).length == 2)
     assert(multis(two).map(_.child).toSet == Set(v, w))
+  }
+
+  test("calls default to 128 paths and to the target batch size in extra bytes") {
+    val exprs = Seq(Field("$.a", IntegerType).gpu(v), Field("$.b", StringType).gpu(v))
+    def limits(settings: (String, String)*): (Int, Long) = {
+      val conf = new SQLConf
+      settings.foreach { case (k, value) => conf.setConfString(k, value) }
+      SQLConf.withExistingConf(conf) {
+        val m = onlyMulti(combine(exprs, conf))
+        (m.maxPathsPerCall, m.maxExtraBytesPerCall)
+      }
+    }
+    assert(limits() == (128, 1L << 30))
+    assert(limits(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "512m") == (128, 512L << 20))
+    assert(limits(RapidsConf.GPU_BATCH_SIZE_BYTES.key -> "512m",
+      RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.key -> "1000",
+      RapidsConf.VARIANT_MULTI_FIELD_MAX_PATHS_PER_CALL.key -> "7") == (7, 1000L))
   }
 
   test("a single extraction is not combined") {
