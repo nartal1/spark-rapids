@@ -23,11 +23,14 @@ package com.nvidia.spark.rapids
 import java.lang.reflect.Modifier
 import java.util.Optional
 
+import scala.collection.mutable
+
 import ai.rapids.cudf.{ColumnVector, ColumnView, DType, Scalar, Table, VariantOperationResult,
   VariantUtils}
 import ai.rapids.cudf.ast.{AstExpression, BinaryOperation, BinaryOperator, ColumnReference,
   Literal}
 import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.RapidsPluginImplicits._
 
 /**
  * Adapts Spark's physical Variant layout to cuDF and scopes ownership of raw extraction results.
@@ -41,6 +44,25 @@ private[rapids] object GpuVariantExtraction {
   /** The APIs above plus the status-aware cast, which only decimal targets decode through. */
   def hasDecimalApis(loadClass: String => Class[_]): Boolean =
     hasApis(loadClass, statusCastRequired = true)
+
+  /**
+   * The required APIs plus the multi-path extraction, which only combined extractions call: a
+   * static `getVariantFieldValuesWithStatus(ColumnView, String[])` returning one result per path.
+   */
+  def hasMultiFieldApis(loadClass: String => Class[_]): Boolean = {
+    hasRequiredApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val result = loadClass("ai.rapids.cudf.VariantOperationResult")
+        val extract = utils.getMethod("getVariantFieldValuesWithStatus", classOf[ColumnView],
+          classOf[Array[String]])
+        extract.getReturnType == java.lang.reflect.Array.newInstance(result, 0).getClass &&
+          Modifier.isStatic(extract.getModifiers)
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: LinkageError => false
+      }
+    }
+  }
 
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
@@ -74,13 +96,92 @@ private[rapids] object GpuVariantExtraction {
   }
 
   /**
+   * The checks that depend only on one batch's input, or on a path prefix, shared by every
+   * extraction from that input so that each runs at most once per batch. Holds only the answers;
+   * the view belongs to the scope that created this object, and no check runs after it closes.
+   *
+   * Prefixes are resolved one per call, in path order, stopping at the first prefix that settles
+   * the answer. The check reads only a header byte, but extraction copies the whole value at the
+   * prefix, and the prefixes of one path are nested, so a combined call could hold several
+   * copies of the same bytes.
+   */
+  final class BatchChecks private[GpuVariantExtraction] (cudfVariant: ColumnView) {
+    private val sizeChecks = mutable.HashMap.empty[Long, Boolean]
+    private var headerCheck: Option[Boolean] = None
+    private val rootChecks = mutable.HashMap.empty[Seq[Int], Boolean]
+    private val prefixChecks = mutable.HashMap.empty[(Seq[Int], String), Boolean]
+
+    // How often each check ran, for tests.
+    private[rapids] var sizeCheckRuns = 0
+    private[rapids] var headerCheckRuns = 0
+    private[rapids] var rootCheckRuns = 0
+    private[rapids] var prefixesResolved = 0
+
+    def exceedsSizeLimit(sizeLimit: Long): Boolean = sizeChecks.getOrElseUpdate(sizeLimit, {
+      sizeCheckRuns += 1
+      GpuVariantExtraction.exceedsSizeLimit(cudfVariant, sizeLimit)
+    })
+
+    def hasInvalidMetadataHeader: Boolean = headerCheck.getOrElse {
+      headerCheckRuns += 1
+      val invalid = GpuVariantExtraction.hasInvalidMetadataHeader(cudfVariant)
+      headerCheck = Some(invalid)
+      invalid
+    }
+
+    // Rows under a SQL-null parent can carry any bytes, so the root is read through a view with
+    // the parent's validity.
+    def rootHasUnrecognizedPrimitive(unrecognizedIds: Seq[Int]): Boolean =
+      rootChecks.getOrElseUpdate(unrecognizedIds, {
+        rootCheckRuns += 1
+        withResource(cudfVariant.getChildColumnView(1)) { value =>
+          withResource(value.getChildColumnView(0)) { bytes =>
+            withResource(new ColumnView(DType.LIST, cudfVariant.getRowCount,
+                Optional.of[java.lang.Long](cudfVariant.getNullCount), cudfVariant.getValid,
+                value.getOffsets, Array(bytes))) { parentValue =>
+              withResource(parentValue.extractListElement(0)) { header =>
+                anyUnrecognizedPrimitive(header, unrecognizedIds)
+              }
+            }
+          }
+        }
+      })
+
+    /** True when any row's value at any of `prefixes` is such a primitive. */
+    def anyPrefixHasUnrecognizedPrimitive(
+        prefixes: Seq[String],
+        unrecognizedIds: Seq[Int]): Boolean = {
+      def known(prefix: String) = prefixChecks.get((unrecognizedIds, prefix))
+      prefixes.exists(known(_).contains(true)) || {
+        prefixes.distinct.filter(known(_).isEmpty).exists { prefix =>
+          resolvePrefix(prefix, unrecognizedIds)
+        }
+      }
+    }
+
+    private def resolvePrefix(prefix: String, unrecognizedIds: Seq[Int]): Boolean = {
+      prefixesResolved += 1
+      val unrecognized =
+        withResource(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, prefix)) { step =>
+          withResource(step.getValue.extractListElement(0)) { header =>
+            anyUnrecognizedPrimitive(header, unrecognizedIds)
+          }
+        }
+      prefixChecks.put((unrecognizedIds, prefix), unrecognized)
+      unrecognized
+    }
+  }
+
+  /**
    * The extraction result for one batch, together with the normalized cuDF Variant view it was
-   * computed from, so that the checks below reuse that view instead of rebuilding it.
+   * computed from and the checks shared by every extraction from that view, so that the checks
+   * below reuse the view instead of rebuilding it.
    */
   final class Extraction private[GpuVariantExtraction] (
       result: VariantOperationResult,
       cudfVariant: ColumnView,
-      val path: String) {
+      val path: String,
+      private[rapids] val checks: BatchChecks) {
     def getValue: ColumnVector = result.getValue
     def getStatus: ColumnVector = result.getStatus
     def rowCount: Long = cudfVariant.getRowCount
@@ -93,11 +194,11 @@ private[rapids] object GpuVariantExtraction {
      * checks the metadata header only when it resolves an object key, which for a path that
      * starts with an object key happens for every row with a non-null parent. Rows under a
      * SQL-null parent are ignored by the header check; the size check may count them, which only
-     * costs a fallback.
+     * costs a fallback. Both checks depend only on the input, so they run once per batch.
      */
     def failsVariantConstructor(sizeLimit: Long = SparkVariantSizeLimit): Boolean = {
-      exceedsSizeLimit(cudfVariant, sizeLimit) ||
-        (!path.startsWith("$.") && hasInvalidMetadataHeader(cudfVariant))
+      checks.exceedsSizeLimit(sizeLimit) ||
+        (!path.startsWith("$.") && checks.hasInvalidMetadataHeader)
     }
 
     /**
@@ -113,31 +214,15 @@ private[rapids] object GpuVariantExtraction {
     }
 
     private[rapids] def hasUnrecognizedPrimitiveStep(unrecognizedIds: Seq[Int]): Boolean = {
-      // Rows under a SQL-null parent can carry any bytes, so the root is read through a view
-      // with the parent's validity. Every other row reaches the root: a decoded value, a Variant
-      // null or a missing step under an object or array root cannot have such a root, and the
-      // caller has already ruled out malformed rows.
-      def root = withResource(cudfVariant.getChildColumnView(1)) { value =>
-        withResource(value.getChildColumnView(0)) { bytes =>
-          withResource(new ColumnView(DType.LIST, cudfVariant.getRowCount,
-              Optional.of[java.lang.Long](cudfVariant.getNullCount), cudfVariant.getValid,
-              value.getOffsets, Array(bytes))) { parentValue =>
-            withResource(parentValue.extractListElement(0)) { header =>
-              anyUnrecognizedPrimitive(header, unrecognizedIds)
-            }
-          }
-        }
-      }
-      def atPrefix(prefix: String) =
-        withResource(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, prefix)) { step =>
-          withResource(step.getValue.extractListElement(0)) { header =>
-            anyUnrecognizedPrimitive(header, unrecognizedIds)
-          }
-        }
+      // Every row with a non-null parent reaches the root: a decoded value, a Variant null or a
+      // missing step under an object or array root cannot have such a root, and the caller has
+      // already ruled out malformed rows. The root and each prefix are checked once per batch.
       unrecognizedIds.nonEmpty && (pathPrefixes(path) match {
         // A path the shared parser cannot split falls back rather than skipping the prefixes.
         case None => true
-        case Some(prefixes) => root || prefixes.exists(atPrefix)
+        case Some(prefixes) =>
+          checks.rootHasUnrecognizedPrimitive(unrecognizedIds) ||
+            checks.anyPrefixHasUnrecognizedPrimitive(prefixes, unrecognizedIds)
       })
     }
   }
@@ -147,6 +232,19 @@ private[rapids] object GpuVariantExtraction {
    * Int.MaxValue bytes or more uses 64-bit offsets, which a LIST view cannot read. Such a batch
    * has to be evaluated on the CPU.
    */
+  /**
+   * The bytes of the Variant value child. An extracted value is a byte range of its row's value,
+   * so this bounds the payload of one extraction.
+   */
+  def valueBytes(variantStruct: ColumnView): Long = {
+    withResource(variantStruct.getChildColumnView(0)) { value =>
+      value.getType match {
+        case DType.LIST => withResource(value.getChildColumnView(0))(_.getRowCount)
+        case _ => dataLength(value)
+      }
+    }
+  }
+
   def supportsLayout(variantStruct: ColumnView): Boolean = {
     (0 until variantStruct.getNumChildren).forall { i =>
       withResource(variantStruct.getChildColumnView(i)) { child =>
@@ -176,8 +274,62 @@ private[rapids] object GpuVariantExtraction {
       path: String)(f: Extraction => T): T = {
     withCudfVariantView(variantStruct) { cudfVariant =>
       withResource(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, path)) { result =>
-        f(new Extraction(result, cudfVariant, path))
+        f(new Extraction(result, cudfVariant, path, new BatchChecks(cudfVariant)))
       }
+    }
+  }
+
+  /** Extracts `paths` in calls of at most `pathsPerCall` paths; see the overload below. */
+  def withRawExtractions(
+      variantStruct: ColumnView,
+      paths: Seq[String],
+      pathsPerCall: Int)(f: Extraction => Unit): Unit = {
+    require(pathsPerCall > 0, s"pathsPerCall must be positive, got $pathsPerCall")
+    withRawExtractionCalls(variantStruct, paths.grouped(pathsPerCall).toSeq)(f)
+  }
+
+  /**
+   * Extracts several paths from one batch, one native call per element of `calls`, calling `f`
+   * once per path in order. The extractions share one `BatchChecks`. Each one is borrowed only
+   * for its call: its columns are released as soon as `f` returns, so at most one call's raw
+   * columns are held at once. A call with more than one path uses the multi-path API.
+   * Callers check `supportsLayout` first.
+   */
+  def withRawExtractionCalls(
+      variantStruct: ColumnView,
+      calls: Seq[Seq[String]])(f: Extraction => Unit): Unit = {
+    require(calls.forall(_.nonEmpty), "every extraction call needs at least one path")
+    withCudfVariantView(variantStruct) { cudfVariant =>
+      val checks = new BatchChecks(cudfVariant)
+      calls.foreach { chunk =>
+        consumeEach(extract(cudfVariant, chunk)) { (result, i) =>
+          f(new Extraction(result, cudfVariant, chunk(i), checks))
+        }
+      }
+    }
+  }
+
+  /** One owning result per path, from one native call. */
+  private def extract(cudfVariant: ColumnView, paths: Seq[String]): Array[VariantOperationResult] =
+    paths match {
+      case Seq(path) => Array(VariantUtils.getVariantFieldValueWithStatus(cudfVariant, path))
+      case _ => VariantUtils.getVariantFieldValuesWithStatus(cudfVariant, paths.toArray)
+    }
+
+  /**
+   * Passes each result to `f` in order and closes it as soon as `f` returns. Every result is
+   * closed, including those not yet reached when `f` fails.
+   */
+  private def consumeEach[R <: AutoCloseable](results: Array[R])(f: (R, Int) => Unit): Unit = {
+    var next = 0
+    try {
+      while (next < results.length) {
+        val i = next
+        next += 1
+        withResource(results(i))(f(_, i))
+      }
+    } finally {
+      results.drop(next).safeClose()
     }
   }
 

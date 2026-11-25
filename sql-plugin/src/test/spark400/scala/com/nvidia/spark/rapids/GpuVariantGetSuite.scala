@@ -22,6 +22,8 @@ package com.nvidia.spark.rapids
 
 import java.util.{Arrays, Optional}
 
+import scala.collection.mutable
+
 import ai.rapids.cudf.{ColumnVector, ColumnView, DType, HostColumnVector,
   VariantOperationStatus, VariantUtils}
 import com.nvidia.spark.rapids.Arm.withResource
@@ -643,6 +645,57 @@ class GpuVariantGetSuite extends AnyFunSuite {
           withResource(decode(raw, IntegerType)(noFallback)) { result =>
             withResource(result.copyToHost())(host => assert(host.getInt(0) == 1))
           }
+        }
+      }
+    }
+  }
+
+  test("a single extraction has its own checks, and each runs once per size limit") {
+    withVariant(Seq(encodedValue, emptyObject)) { variant =>
+      val first = GpuVariantExtraction.withRawExtraction(variant, "$[0]") { raw =>
+        assert(!raw.failsVariantConstructor())
+        assert(!raw.failsVariantConstructor())
+        assert(raw.failsVariantConstructor(sizeLimit = 4))
+        assert(raw.checks.sizeCheckRuns == 2)
+        assert(raw.checks.headerCheckRuns == 1)
+        raw.checks
+      }
+      GpuVariantExtraction.withRawExtraction(variant, "$[0]") { raw =>
+        assert(!(raw.checks eq first))
+        assert(raw.checks.sizeCheckRuns == 0)
+      }
+    }
+  }
+
+  test("batched extractions release each result after its callback, even on failure") {
+    val paths = Seq("$.id", "$[0]", "$.missing")
+    withVariant(Seq(encodedValue)) { variant =>
+      Seq(1, 2, 3).foreach { pathsPerCall =>
+        withClue(s"pathsPerCall=$pathsPerCall") {
+          val held = mutable.ArrayBuffer[ColumnVector]()
+          GpuVariantExtraction.withRawExtractions(variant, paths, pathsPerCall) { raw =>
+            // The previous result is closed before the next callback starts.
+            held.foreach(column => assert(column.getRefCount == 0))
+            assert(raw.getValue.getRefCount > 0)
+            held += raw.getValue
+          }
+          assert(held.length == paths.length && held.forall(_.getRefCount == 0))
+          val failure = new IllegalStateException("callback failure")
+          held.clear()
+          val actual = intercept[IllegalStateException] {
+            GpuVariantExtraction.withRawExtractions(variant, paths, pathsPerCall) { raw =>
+              held += raw.getValue
+              throw failure
+            }
+          }
+          assert(actual eq failure)
+          assert(held.length == 1 && held.head.getRefCount == 0)
+        }
+      }
+      // The input stays usable.
+      GpuVariantExtraction.withRawExtractions(variant, Seq("$.id"), 1) { raw =>
+        withResource(decode(raw, IntegerType)(noFallback)) { result =>
+          withResource(result.copyToHost())(host => assert(host.getInt(0) == 1))
         }
       }
     }

@@ -28,6 +28,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, AttributeSeq, AttributeSet, Expression, LeafExpression, PlanExpression}
 import org.apache.spark.sql.catalyst.expressions.codegen.CodegenFallback
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.CudfBinaryPredicateWithSideEffect
 
 /**
  * This class is used to compute equality of (sub)expression trees. Expressions can be added
@@ -120,7 +121,9 @@ class GpuEquivalentExpressions {
    * on the CPU will not execute all of the paths and then pick the final answer out of the results.
    * So if a conditional expression GpuIf, GpuCaseWhen, and GpuCoalesce show up we can only
    * deduplicate expressions that are unconditionally executed. This is typically the first
-   * predicate, or the first expression for GpuCoalesce. We also skip CodegenFallback
+   * predicate, or the first expression for GpuCoalesce. GpuAnd and GpuOr evaluate a right side
+   * with side effects only on the rows that the left side does not decide, so only the left side
+   * is unconditionally executed. We also skip CodegenFallback
    * but we don't use it on the GPU so it is kind of unneeded.
    */
   private def childrenToRecurse(expr: Expression): Seq[Expression] = expr match {
@@ -145,6 +148,12 @@ class GpuEquivalentExpressions {
         c.children.head :: Nil
       } else {
         c.children
+      }
+    case p: CudfBinaryPredicateWithSideEffect =>
+      if (hasSideEffects(p.right)) {
+        p.left :: Nil
+      } else {
+        p.children
       }
     case other => other.children
   }

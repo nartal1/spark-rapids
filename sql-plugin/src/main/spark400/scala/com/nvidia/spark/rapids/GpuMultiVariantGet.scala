@@ -1,0 +1,276 @@
+/*
+ * Copyright (c) 2026, NVIDIA CORPORATION.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/*** spark-rapids-shim-json-lines
+{"spark":["400","420"],"carryForward":"all"}
+{"spark":["400db173","410db183"],"carryForward":"none"}
+spark-rapids-shim-json-lines ***/
+package com.nvidia.spark.rapids
+
+import scala.collection.immutable.BitSet
+import scala.collection.mutable
+
+import ai.rapids.cudf.{ColumnVector, ColumnView}
+import com.nvidia.spark.Retryable
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
+
+import org.apache.spark.internal.Logging
+import org.apache.spark.sql.catalyst.expressions.{CreateNamedStruct, Expression, Literal,
+  NamedExpression}
+import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.rapids.GpuGetStructField
+import org.apache.spark.sql.rapids.catalyst.expressions.{GpuExpressionCombiner,
+  GpuExpressionEquals}
+import org.apache.spark.sql.types.{DataType, StructField, StructType}
+
+/** One combined extraction: its path, its target type and Spark's expression for it. */
+case class VariantFieldSpec(path: String, dataType: DataType, cpuFallback: VariantGet)
+
+/**
+ * Groups `GpuVariantGet`s over semantically equal inputs. Each distinct extraction gets a dense
+ * slot in one shared `GpuMultiVariantGet`, and is replaced by a `GpuGetStructField` of its slot.
+ * Without the multi-path cuDF API no two combiners are equal, so nothing is combined.
+ */
+class VariantGetCombiner(private val exp: GpuVariantGet) extends GpuExpressionCombiner {
+  // Asked once per combiner, so grouping costs no reflection per comparison.
+  private val combinable = GpuVariantGet.isVariantMultiFieldCudfAvailable
+  private val toCombine = mutable.LinkedHashMap.empty[GpuExpressionEquals, Int]
+  private var built = false
+  addExpression(exp)
+
+  override def toString: String = s"VariantGetCombiner $toCombine"
+
+  override def hashCode: Int = "GpuVariantGet".hashCode + exp.child.semanticHash() * 17
+
+  override def equals(o: Any): Boolean = o match {
+    case other: VariantGetCombiner =>
+      combinable && other.combinable && exp.child.semanticEquals(other.exp.child)
+    case _ => false
+  }
+
+  override def addExpression(e: Expression): Unit = {
+    // The shared expression is built from the members on first use, so they must not change
+    // after. Each grouping pass creates its own combiners, so this holds within the framework.
+    require(!built, s"cannot add $e after the combined Variant extraction was built")
+    val key = GpuExpressionEquals(e)
+    if (!toCombine.contains(key)) {
+      toCombine.put(key, toCombine.size)
+    }
+  }
+
+  override def useCount: Int = toCombine.size
+
+  private lazy val multiGet: GpuMultiVariantGet = {
+    built = true
+    val fields = toCombine.toSeq.sortBy(_._2).map { case (key, _) =>
+      val get = key.e.asInstanceOf[GpuVariantGet]
+      VariantFieldSpec(get.path, get.dataType, get.cpuFallback)
+    }
+    val conf = SQLConf.get
+    GpuMultiVariantGet(exp.child, fields)(
+      RapidsConf.VARIANT_MULTI_FIELD_MAX_PATHS_PER_CALL.get(conf),
+      RapidsConf.VARIANT_MULTI_FIELD_MAX_EXTRA_BYTES_PER_CALL.get(conf))
+  }
+
+  override def getReplacementExpression(e: Expression): Option[Expression] = {
+    toCombine.get(GpuExpressionEquals(e)).map { slot =>
+      GpuGetStructField(multiGet, slot, Some(GpuMultiVariantGet.fieldName(slot)))
+    }
+  }
+}
+
+/**
+ * Evaluates several `try_variant_get` extractions over one Variant input into a struct with one
+ * field per extraction. Each field gives the same result as its own `GpuVariantGet`: a field
+ * that needs Spark's semantics for any row is evaluated on the CPU, together with the other such
+ * fields of the batch, while the rest stay on the GPU.
+ */
+case class GpuMultiVariantGet(child: Expression, fields: Seq[VariantFieldSpec])(
+    maxPathsPerCall: Int,
+    maxExtraBytesPerCall: Long)
+  extends GpuUnaryExpression
+  with Retryable
+  with GpuMetricsInjectable
+  with Logging {
+
+  override def otherCopyArgs: Seq[AnyRef] =
+    Seq(Int.box(maxPathsPerCall), Long.box(maxExtraBytesPerCall))
+
+  override def dataType: StructType = StructType(fields.zipWithIndex.map { case (field, i) =>
+    StructField(GpuMultiVariantGet.fieldName(i), field.dataType, nullable = true)
+  })
+
+  override def nullable: Boolean = false
+  override def hasSideEffects: Boolean = true
+  override def prettyName: String = "multi_variant_get"
+
+  private var bridgeMetrics: Map[String, GpuMetric] = Map.empty
+
+  // One bridge per set of fields that fell back, so each is generated once. Few distinct sets
+  // occur in practice; past the cap a bridge is built for the batch and not kept, which costs
+  // generating its projection again for every such batch.
+  @transient private lazy val bridges = mutable.HashMap.empty[BitSet, GpuCpuBridgeExpression]
+  @transient private var bridgeCacheFull = false
+
+  private[rapids] def cachedBridgeCount: Int = bridges.synchronized(bridges.size)
+
+  override def injectMetrics(metrics: Map[String, GpuMetric]): Unit = bridges.synchronized {
+    bridgeMetrics = metrics
+    bridges.values.foreach(_.injectMetrics(metrics))
+  }
+
+  private[rapids] def bridgeFor(slots: Seq[Int]): GpuCpuBridgeExpression = bridges.synchronized {
+    val key = BitSet(slots: _*)
+    bridges.getOrElse(key, {
+      val inputRef = GpuBoundReference(0, child.dataType, child.nullable)(
+        NamedExpression.newExprId, "_variant")
+      val struct = CreateNamedStruct(slots.flatMap { i =>
+        Seq(Literal(GpuMultiVariantGet.fieldName(i)), fields(i).cpuFallback)
+      })
+      val bridge = GpuCpuBridgeExpression(Seq(inputRef), struct, struct.dataType, false)
+      bridge.injectMetrics(bridgeMetrics)
+      if (bridges.size < GpuMultiVariantGet.MaxCachedBridges) {
+        bridges.put(key, bridge)
+      } else if (!bridgeCacheFull) {
+        bridgeCacheFull = true
+        logWarning(s"More than ${GpuMultiVariantGet.MaxCachedBridges} different sets of " +
+          s"fields of $prettyName needed the CPU; bridges for further sets are not cached.")
+      }
+      bridge
+    })
+  }
+
+  override def doColumnar(input: GpuColumnVector): ColumnVector = {
+    GpuVariantMultiExtraction.evaluate(input.getBase, fields.map(f => (f.path, f.dataType)),
+        maxPathsPerCall, maxExtraBytesPerCall) { slots =>
+      GpuVariantGet.evaluateOnCpu(input, bridgeFor(slots))
+    }
+  }
+
+  override def checkpoint(): Unit = ()
+
+  override def restore(): Unit = ()
+}
+
+object GpuMultiVariantGet {
+  private[rapids] val MaxCachedBridges = 16
+
+  def fieldName(slot: Int): String = s"_mvg_$slot"
+}
+
+/**
+ * Evaluates several extractions over one Variant input. Kept apart from the expression so that
+ * other consumers, such as a scan that assembles requested Variant fields, can reuse it.
+ */
+private[rapids] object GpuVariantMultiExtraction {
+  // Device bytes one path needs per row besides its payload: offsets, status, and the native
+  // call's temporaries.
+  private val BytesPerPathRow = 13L
+
+  private def isPrefix(prefix: String, path: String): Boolean =
+    path.length > prefix.length && path.startsWith(prefix) &&
+      (path.charAt(prefix.length) == '.' || path.charAt(prefix.length) == '[')
+
+  /**
+   * Splits distinct paths, in order, into native calls. A call is bounded by the memory it needs
+   * beyond what extracting one path needs anyway: 13 bytes per row for each further path, plus
+   * the payload. A row's values at paths none of which is a prefix of another are disjoint byte
+   * ranges of that row's value, so their payload together is at most `valueBytes`; each level of
+   * nesting among a call's paths adds at most `valueBytes` more. A path that would push the call
+   * over `maxExtraBytesPerCall`, or past `maxPathsPerCall` paths, starts the next call.
+   */
+  def planCalls(
+      paths: Seq[String],
+      rows: Long,
+      valueBytes: Long,
+      maxPathsPerCall: Int,
+      maxExtraBytesPerCall: Long): Seq[Seq[String]] = {
+    def extraBytes(call: Seq[String]): Long = {
+      val nesting = call.map(p => call.count(isPrefix(_, p))).max
+      BytesPerPathRow * rows * (call.length - 1) + valueBytes * nesting
+    }
+    val calls = mutable.ArrayBuffer[Seq[String]]()
+    var current = Vector.empty[String]
+    paths.foreach { path =>
+      val next = current :+ path
+      if (current.nonEmpty &&
+          (next.length > maxPathsPerCall || extraBytes(next) > maxExtraBytesPerCall)) {
+        calls += current
+        current = Vector(path)
+      } else {
+        current = next
+      }
+    }
+    if (current.nonEmpty) {
+      calls += current
+    }
+    calls.toSeq
+  }
+
+  /**
+   * Returns a STRUCT column with one child per field, in field order, each equal to what that
+   * field's own `GpuVariantGet` returns.
+   *
+   * Every distinct path is extracted once, in calls planned by `planCalls`, and decoded for each
+   * field that requests it. A field
+   * whose decoder declines the batch is not covered. The uncovered fields are passed to `cpuEval`
+   * in field order, once, after every extraction has been released; it returns a STRUCT column
+   * with one child per uncovered field, in that order. An input layout that cuDF cannot view
+   * sends every field to `cpuEval`.
+   */
+  def evaluate(
+      variantStruct: ColumnView,
+      fields: Seq[(String, DataType)],
+      maxPathsPerCall: Int,
+      maxExtraBytesPerCall: Long,
+      decode: (GpuVariantExtraction.Extraction, DataType) => Option[ColumnVector] =
+        GpuVariantGet.decodeVariantField)
+      (cpuEval: Seq[Int] => ColumnVector): ColumnVector = {
+    val rows = variantStruct.getRowCount
+    withResource(new Array[ColumnVector](fields.length)) { decoded =>
+      if (GpuVariantExtraction.supportsLayout(variantStruct)) {
+        val slotsByPath = mutable.LinkedHashMap.empty[String, mutable.ArrayBuffer[Int]]
+        fields.zipWithIndex.foreach { case ((path, _), i) =>
+          slotsByPath.getOrElseUpdate(path, mutable.ArrayBuffer.empty[Int]) += i
+        }
+        val calls = planCalls(slotsByPath.keys.toSeq, rows,
+          GpuVariantExtraction.valueBytes(variantStruct), maxPathsPerCall, maxExtraBytesPerCall)
+        GpuVariantExtraction.withRawExtractionCalls(variantStruct, calls) { extraction =>
+          slotsByPath(extraction.path).foreach { i =>
+            decoded(i) = decode(extraction, fields(i)._2).orNull
+          }
+        }
+      }
+      val uncovered = fields.indices.filter(decoded(_) == null)
+      val cpu = if (uncovered.isEmpty) None else Some(cpuEval(uncovered))
+      withResource(cpu) { _ =>
+        val cpuChildren = cpu.toSeq.flatMap { struct =>
+          closeOnExcept(new mutable.ArrayBuffer[ColumnView]()) { views =>
+            uncovered.indices.foreach(i => views += struct.getChildColumnView(i))
+            views.toSeq
+          }
+        }
+        withResource(cpuChildren) { _ =>
+          val columns = fields.indices.map { i =>
+            Option[ColumnView](decoded(i)).getOrElse(cpuChildren(uncovered.indexOf(i)))
+          }
+          ColumnVector.makeStruct(rows, columns: _*)
+        }
+      }
+    }
+  }
+}
