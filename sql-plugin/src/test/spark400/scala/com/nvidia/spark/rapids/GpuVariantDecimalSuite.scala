@@ -519,13 +519,13 @@ class GpuVariantDecimalSuite extends AnyFunSuite {
     }
   }
 
-  test("missing and encoded-null statuses do not hide malformed object field IDs") {
-    // Native binary lookup can visit valid id0 first, while Spark's small-object linear
-    // traversal first sees invalid id1. The metadata dictionary contains only id0 = "id".
+  test("malformed object field IDs fall back for a missing key and for an encoded null") {
+    // Spark's small-object scan reads invalid id1 in the first slot before it can reach valid
+    // id0, whose value is an encoded null. The metadata dictionary contains only id0 = "id".
+    // cuDF scans the same way and reports the row as malformed for either key.
     val row = Array[Byte](2, 2, 1, 0, 0, 0, 1, 0)
     val target = DecimalType(4, 1)
-    Seq(("$.missing", VariantOperationStatus.MISSING_PATH),
-      ("$.id", VariantOperationStatus.VARIANT_NULL)).foreach { case (path, expectedStatus) =>
+    Seq("$.missing", "$.id").foreach { path =>
       val expression = cpu(target).copy(path = Literal(path))
       def cpuValue: String = {
         Option(expression.eval(InternalRow(new VariantVal(row, metadata))))
@@ -540,7 +540,7 @@ class GpuVariantDecimalSuite extends AnyFunSuite {
       withVariant(Seq(row)) { variant =>
         val decoded = GpuVariantExtraction.withRawExtraction(variant, path) { raw =>
           withResource(raw.getStatus.copyToHost()) { host =>
-            assert(host.getByte(0) == expectedStatus.getNativeId)
+            assert(host.getByte(0) == VariantOperationStatus.MALFORMED_VARIANT.getNativeId)
           }
           GpuVariantDecimal.decode(raw, target)
         }
