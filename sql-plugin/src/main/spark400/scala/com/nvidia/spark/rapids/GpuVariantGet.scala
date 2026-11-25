@@ -131,11 +131,19 @@ case class GpuVariantGet(
     if (!GpuVariantExtraction.supportsLayout(input.getBase)) {
       GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
     } else {
-      GpuVariantExtraction.extractOrElse(input.getBase, path) { extraction =>
-        GpuVariantGet.decodeVariantField(extraction, dataType)
-      } {
-        // Extraction and decoding temporaries are released before CPU conversion starts.
-        GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
+      GpuVariantGet.typedTargetIfAvailable(path, dataType) match {
+        case Some(target) =>
+          GpuVariantExtraction.withTypedExtraction(input.getBase, target,
+              GpuVariantGet.UnrecognizedPrimitiveTypeMask)(GpuVariantGet.decodeTypedField)
+            // The typed result is released before CPU conversion starts.
+            .getOrElse(GpuVariantGet.evaluateOnCpu(input, fallbackBridge))
+        case None =>
+          GpuVariantExtraction.extractOrElse(input.getBase, path) { extraction =>
+            GpuVariantGet.decodeVariantField(extraction, dataType)
+          } {
+            // Extraction and decoding temporaries are released before CPU conversion starts.
+            GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
+          }
       }
     }
   }
@@ -202,6 +210,53 @@ object GpuVariantGet extends Logging {
         available
       }
     }
+
+  @volatile private var variantTypedExtractionCudfAvailable = false
+
+  // Lets tests force the fused typed extraction probe's answer; None asks cuDF.
+  @volatile private[rapids] var typedExtractionCudfAvailableOverride: Option[Boolean] = None
+
+  /**
+   * Whether cuDF extracts several paths and decodes them to their target types in one call,
+   * returning each path's status counts and reporting a path step through a primitive type ID
+   * that Spark does not recognize. With it, every target but decimal skips the raw extraction,
+   * the per-field decode, the status counts and the prefix probe.
+   */
+  def isVariantTypedExtractionCudfAvailable: Boolean =
+    typedExtractionCudfAvailableOverride.getOrElse {
+      variantTypedExtractionCudfAvailable || {
+        val available = GpuVariantExtraction.hasTypedExtractionApis(loadCudfClass)
+        variantTypedExtractionCudfAvailable = available
+        available
+      }
+    }
+
+  /**
+   * How the fused extraction decodes `path` as `dt`, or None for a target that decodes from the
+   * raw value: a decimal, whose checks read the encoded precision and scale. Integer targets
+   * accept every encoded width, as `decodeAnyWidthInteger` does.
+   */
+  private[rapids] def typedTarget(
+      path: String,
+      dt: DataType): Option[GpuVariantExtraction.TypedTarget] = {
+    def target(dtype: DType, anyWidthInteger: Boolean = false) =
+      Some(GpuVariantExtraction.TypedTarget(path, dtype, anyWidthInteger))
+    dt match {
+      case BooleanType => target(DType.BOOL8)
+      case FloatType => target(DType.FLOAT32)
+      case DoubleType => target(DType.FLOAT64)
+      case StringType => target(DType.STRING)
+      case ByteType | ShortType | IntegerType | LongType =>
+        target(integerDType(dt), anyWidthInteger = true)
+      case _ => None
+    }
+  }
+
+  /** `typedTarget` when this cuDF has the fused extraction, else None. */
+  private[rapids] def typedTargetIfAvailable(
+      path: String,
+      dt: DataType): Option[GpuVariantExtraction.TypedTarget] =
+    if (isVariantTypedExtractionCudfAvailable) typedTarget(path, dt) else None
 
   /** Whether extractions over the same input can be combined into one multi-path call. */
   def isVariantMultiFieldCudfAvailable: Boolean = multiFieldCudfAvailableOverride.getOrElse {
@@ -324,6 +379,55 @@ object GpuVariantGet extends Logging {
       if (covered) Some(value.incRefCount()) else None
     }
   }
+
+  // Final statuses that leave a fused field on the GPU, whatever its target.
+  private val TypedCoveredStatuses: Set[Int] = Set(VariantOperationStatus.SUCCESS,
+    VariantOperationStatus.ROW_NULL, VariantOperationStatus.MISSING_PATH,
+    VariantOperationStatus.VARIANT_NULL).map(_.getNativeId)
+
+  /**
+   * The decoded value of a fused extraction as an owning column, or None when any row needs
+   * Spark's CPU semantics, so that the caller evaluates the field on the CPU. See
+   * `isTypedCovered`.
+   */
+  private[rapids] def decodeTypedField(
+      extraction: GpuVariantExtraction.TypedExtraction): Option[ColumnVector] =
+    NvtxRegistry.VARIANT_DECODE {
+      if (isTypedCovered(extraction)) Some(extraction.getValue.incRefCount()) else None
+    }
+
+  /**
+   * Whether a fused extraction gives Spark's result for every row. It decides from the final
+   * status counts what `isCovered` and `decodeAnyWidthInteger` decide for a raw extraction: a row
+   * stays on the GPU when it decoded, has a SQL-null parent, is a missing path or is a Variant
+   * null, and for an integer target also when it overflows, which Spark's try cast returns as
+   * NULL. Any other status needs Spark's semantics: a type mismatch, an invalid conversion,
+   * malformed bytes, or UNKNOWN_TYPE. The extraction reports UNKNOWN_TYPE exactly for the rows
+   * the raw extraction reports missing because a path step met a primitive type ID that Spark
+   * rejects, which is what the prefix probe looks for, so no probe runs. A status this code does
+   * not know also falls back. The Variant constructor check is the same as for a raw extraction.
+   */
+  private[rapids] def isTypedCovered(
+      extraction: GpuVariantExtraction.TypedExtraction): Boolean =
+    NvtxRegistry.VARIANT_COVERAGE {
+      val counts = extraction.statusCounts
+      val overflowId = VariantOperationStatus.OVERFLOW.getNativeId
+      counts.indices.forall { id =>
+        counts(id) == 0 || TypedCoveredStatuses(id) ||
+          (id == overflowId && extraction.target.anyWidthInteger)
+      } && (extraction.parentNullCount == extraction.rowCount ||
+        !extraction.failsVariantConstructor())
+    }
+
+  /** Bit `i` set for each primitive type ID `i` in `ids`, which are 0 to 63. */
+  private[rapids] def typeIdMask(ids: Seq[Int]): Long = ids.foldLeft(0L) { (mask, id) =>
+    require(id >= 0 && id < 64, s"Variant primitive type IDs are 0 to 63, got $id")
+    mask | (1L << id)
+  }
+
+  /** `UnrecognizedPrimitiveTypeIds` as the fused extraction's unknown type mask. */
+  private[rapids] lazy val UnrecognizedPrimitiveTypeMask: Long =
+    typeIdMask(UnrecognizedPrimitiveTypeIds)
 
   // The status column is non-nullable UINT8. If cuDF changes that, contains fails the query
   // rather than reading the wrong width.

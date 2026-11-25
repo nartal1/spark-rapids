@@ -309,15 +309,77 @@ private[rapids] object GpuVariantMultiExtraction {
   }
 
   /**
+   * Device bytes one fused path needs per row besides its string payload: the native call's
+   * temporaries, 9 bytes, and its typed output, which is the value or, for a string, its offset.
+   * Its validity adds one bit.
+   */
+  private[rapids] def typedBytesPerRow(dtype: DType): Long =
+    9L + (if (dtype == DType.STRING) 4 else dtype.getSizeInBytes)
+
+  /**
+   * Distinct fused targets ordered step by step like `orderPaths`, and then by type, so that the
+   * targets under one parent, and the targets of one path, are adjacent.
+   */
+  def orderTargets(
+      targets: Seq[GpuVariantExtraction.TypedTarget]): Seq[GpuVariantExtraction.TypedTarget] = {
+    targets.sortBy { t =>
+      (GpuVariantGet.supportedPathSteps(t.path).getOrElse(Seq(t.path)),
+        (t.dtype.getTypeId.getNativeId, t.dtype.getScale, t.anyWidthInteger))
+    }(Ordering.Tuple2(stepOrdering, Ordering[(Int, Int, Boolean)]))
+  }
+
+  /**
+   * Splits distinct fused targets, in order, into native calls. A call is bounded, like the raw
+   * calls of `planCalls`, by the memory it needs beyond what extracting one path needs anyway:
+   * for each further target, its temporaries and its typed output for every row
+   * (`typedBytesPerRow` plus a validity bit). A fused call adds no payload: its only payload is
+   * the characters of its string targets, and a row's strings are disjoint byte ranges of its
+   * value whatever the nesting of their paths, since a string has no children, so together they
+   * are at most `valueBytes`, which one string path can need. A target that would push the call
+   * over `maxExtraBytesPerCall`, or past `maxPathsPerCall` targets, starts the next call.
+   */
+  def planTypedCalls(
+      targets: Seq[GpuVariantExtraction.TypedTarget],
+      rows: Long,
+      maxPathsPerCall: Int,
+      maxExtraBytesPerCall: Long): Seq[Seq[GpuVariantExtraction.TypedTarget]] = {
+    val calls = mutable.ArrayBuffer[Seq[GpuVariantExtraction.TypedTarget]]()
+    val current = mutable.ArrayBuffer.empty[GpuVariantExtraction.TypedTarget]
+    var extraBytes = 0L
+    targets.foreach { target =>
+      val nextExtraBytes = extraBytes + rows * typedBytesPerRow(target.dtype) + (rows + 7) / 8
+      if (current.isEmpty) {
+        current += target
+      } else if (current.length >= maxPathsPerCall || nextExtraBytes > maxExtraBytesPerCall) {
+        calls += current.toList
+        current.clear()
+        current += target
+        extraBytes = 0L
+      } else {
+        current += target
+        extraBytes = nextExtraBytes
+      }
+    }
+    if (current.nonEmpty) {
+      calls += current.toList
+    }
+    calls.toSeq
+  }
+
+  /**
    * Returns a STRUCT column with one child per field, in field order, each equal to what that
    * field's own `GpuVariantGet` returns.
    *
-   * Every distinct path is extracted once, in calls planned by `planCalls` over the paths in
-   * `orderPaths` order, and decoded for each field that requests it. A field
-   * whose decoder declines the batch is not covered. The uncovered fields are passed to `cpuEval`
-   * in field order, once, after every extraction has been released; it returns a STRUCT column
-   * with one child per uncovered field, in that order. An input layout that cuDF cannot view
-   * sends every field to `cpuEval`.
+   * When cuDF has the fused typed extraction, every field it can decode is extracted and decoded
+   * by it: each distinct path and target type once, in calls planned by `planTypedCalls` over the
+   * targets in `orderTargets` order, and checked by `decodeTyped`. Every other field, and every
+   * field without the fused API, goes through a raw extraction: each distinct path once, in calls
+   * planned by `planCalls` over the paths in `orderPaths` order, and decoded by `decode` for each
+   * field that requests it. Both share the batch's input checks. A field whose decoder declines
+   * the batch is not covered. The uncovered fields are passed to `cpuEval` in field order, once,
+   * after every extraction has been released; it returns a STRUCT column with one child per
+   * uncovered field, in that order. An input layout that cuDF cannot view sends every field to
+   * `cpuEval`.
    */
   def evaluate(
       variantStruct: ColumnView,
@@ -325,20 +387,43 @@ private[rapids] object GpuVariantMultiExtraction {
       maxPathsPerCall: Int,
       maxExtraBytesPerCall: Long,
       decode: (GpuVariantExtraction.Extraction, DataType) => Option[ColumnVector] =
-        GpuVariantGet.decodeVariantField)
+        GpuVariantGet.decodeVariantField,
+      decodeTyped: GpuVariantExtraction.TypedExtraction => Option[ColumnVector] =
+        GpuVariantGet.decodeTypedField)
       (cpuEval: Seq[Int] => ColumnVector): ColumnVector = {
     val rows = variantStruct.getRowCount
     withResource(new Array[ColumnVector](fields.length)) { decoded =>
       if (GpuVariantExtraction.supportsLayout(variantStruct)) {
+        val slotsByTarget =
+          mutable.LinkedHashMap.empty[GpuVariantExtraction.TypedTarget, mutable.ArrayBuffer[Int]]
         val slotsByPath = mutable.LinkedHashMap.empty[String, mutable.ArrayBuffer[Int]]
-        fields.zipWithIndex.foreach { case ((path, _), i) =>
-          slotsByPath.getOrElseUpdate(path, mutable.ArrayBuffer.empty[Int]) += i
+        fields.zipWithIndex.foreach { case ((path, dt), i) =>
+          GpuVariantGet.typedTargetIfAvailable(path, dt) match {
+            case Some(target) =>
+              slotsByTarget.getOrElseUpdate(target, mutable.ArrayBuffer.empty[Int]) += i
+            case None =>
+              slotsByPath.getOrElseUpdate(path, mutable.ArrayBuffer.empty[Int]) += i
+          }
         }
-        val calls = planCalls(orderPaths(slotsByPath.keys.toSeq), rows,
-          GpuVariantExtraction.valueBytes(variantStruct), maxPathsPerCall, maxExtraBytesPerCall)
-        GpuVariantExtraction.withRawExtractionCalls(variantStruct, calls) { extraction =>
-          slotsByPath(extraction.path).foreach { i =>
-            decoded(i) = decode(extraction, fields(i)._2).orNull
+        GpuVariantExtraction.withExtractionScope(variantStruct) { scope =>
+          if (slotsByTarget.nonEmpty) {
+            val calls = planTypedCalls(orderTargets(slotsByTarget.keys.toSeq), rows,
+              maxPathsPerCall, maxExtraBytesPerCall)
+            scope.typedCalls(calls, GpuVariantGet.UnrecognizedPrimitiveTypeMask) { extraction =>
+              slotsByTarget(extraction.target).foreach { i =>
+                decoded(i) = decodeTyped(extraction).orNull
+              }
+            }
+          }
+          if (slotsByPath.nonEmpty) {
+            val calls = planCalls(orderPaths(slotsByPath.keys.toSeq), rows,
+              GpuVariantExtraction.valueBytes(variantStruct), maxPathsPerCall,
+              maxExtraBytesPerCall)
+            scope.rawCalls(calls) { extraction =>
+              slotsByPath(extraction.path).foreach { i =>
+                decoded(i) = decode(extraction, fields(i)._2).orNull
+              }
+            }
           }
         }
       }

@@ -39,6 +39,7 @@ public final class VariantApiTestFixtures {
   public static class Result extends CloseableResult {
     public ColumnVector getValue() { return null; }
     public ColumnVector getStatus() { return null; }
+    public long[] getStatusCounts() { return null; }
   }
 
   public static class ExtractionOnlyUtils {
@@ -91,6 +92,62 @@ public final class VariantApiTestFixtures {
 
   public static class NonStaticStatusCountUtils extends IntegerCastOnlyUtils {
     public long[] countVariantStatuses(ColumnView status) { return null; }
+  }
+
+  // Fused typed extraction variants. Each one changes a single member of TypedUtils.
+
+  public static class TypedUtils extends Utils {
+    public static Result[] extractTypedVariantFields(ColumnView input, String[] paths,
+        DType[] types, boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus) {
+      return null;
+    }
+  }
+
+  public static class WrongTypedReturnUtils extends Utils {
+    public static Result extractTypedVariantFields(ColumnView input, String[] paths,
+        DType[] types, boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus) {
+      return null;
+    }
+  }
+
+  public static class WrongTypedParametersUtils extends Utils {
+    public static Result[] extractTypedVariantFields(ColumnView input, String[] paths,
+        DType[] types, boolean[] anyWidthInteger, long unknownTypeMask) {
+      return null;
+    }
+  }
+
+  public static class NonStaticTypedUtils extends Utils {
+    public Result[] extractTypedVariantFields(ColumnView input, String[] paths,
+        DType[] types, boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus) {
+      return null;
+    }
+  }
+
+  public static class TypedWithoutPlainCastUtils extends StatusCastOnlyUtils {
+    public static Result[] extractTypedVariantFields(ColumnView input, String[] paths,
+        DType[] types, boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus) {
+      return null;
+    }
+  }
+
+  // A result without status counts, for utils that are otherwise TypedUtils.
+  public static class NoCountsResult extends CloseableResult {
+    public ColumnVector getValue() { return null; }
+    public ColumnVector getStatus() { return null; }
+  }
+
+  public static class NoCountsUtils {
+    public static NoCountsResult getVariantFieldValueWithStatus(ColumnView input, String path) {
+      return null;
+    }
+    public static ColumnVector castVariantValue(ColumnView input, DType type) { return null; }
+    public static NoCountsResult castVariantValueWithStatus(
+        ColumnView input, DType type, ColumnView prior) { return null; }
+    public static NoCountsResult[] extractTypedVariantFields(ColumnView input, String[] paths,
+        DType[] types, boolean[] anyWidthInteger, long unknownTypeMask, boolean withStatus) {
+      return null;
+    }
   }
 
   public static class WrongMultiFieldReturnUtils extends Utils {
@@ -252,6 +309,13 @@ public final class VariantApiTestFixtures {
     public static final Status VARIANT_NULL = null;
     public static final Status MALFORMED_VARIANT = null;
     public static final Status ROW_NULL = null;
+    public static final Status UNKNOWN_TYPE = null;
+  }
+
+  public static class MissingUnknownTypeStatus extends NativeId {
+    public static final MissingUnknownTypeStatus VARIANT_NULL = null;
+    public static final MissingUnknownTypeStatus MALFORMED_VARIANT = null;
+    public static final MissingUnknownTypeStatus ROW_NULL = null;
   }
 
   public static class MissingNativeIdStatus {
