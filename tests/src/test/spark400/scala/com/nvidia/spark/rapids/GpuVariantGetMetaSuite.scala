@@ -51,7 +51,8 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     try {
       thread.setContextClassLoader(new ClassLoader(null) {})
       val module = moduleClass.getField("MODULE$").get(null)
-      Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable").foreach { probe =>
+      Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
+          "isVariantMultiFieldCudfAvailable").foreach { probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
         }
@@ -156,6 +157,47 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
         assert(!fixtureApis(status = status))
         assert(fixtureApis(status = status, check = GpuVariantExtraction.hasRequiredApis))
       }
+    }
+  }
+
+  test("the multi-path extraction must be static, take a path array, and return results") {
+    def multiField(utils: Class[_]): Boolean =
+      fixtureApis(utils = utils, check = GpuVariantExtraction.hasMultiFieldApis)
+    assert(multiField(classOf[MultiFieldUtils]))
+    // Without it, single extractions keep every target on the GPU.
+    assert(!multiField(classOf[Utils]))
+    assert(fixtureApis(utils = classOf[Utils]))
+    Seq(classOf[WrongMultiFieldReturnUtils], classOf[WrongMultiFieldParametersUtils],
+      classOf[NonStaticMultiFieldUtils], classOf[MultiFieldWithoutPlainCastUtils]).foreach {
+      utils => withClue(utils.getSimpleName) { assert(!multiField(utils)) }
+    }
+    assert(!GpuVariantExtraction.hasMultiFieldApis(_ => throw new ClassNotFoundException))
+    assert(!GpuVariantExtraction.hasMultiFieldApis(_ => throw new NoClassDefFoundError))
+    // The cuDF on the test classpath provides it.
+    assert(GpuVariantExtraction.hasMultiFieldApis(loadClass))
+  }
+
+  test("a missing multi-path API tags nothing off the GPU and combines nothing") {
+    val previous = GpuVariantGet.multiFieldCudfAvailableOverride
+    try {
+      Seq(false, true).foreach { available =>
+        GpuVariantGet.multiFieldCudfAvailableOverride = Some(available)
+        val conf = new RapidsConf(Map(
+          RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+          RapidsConf.INCOMPATIBLE_OPS.key -> "true"))
+        val gets = Seq("$.a" -> IntegerType, "$.b" -> DecimalType(10, 2)).map {
+          case (path, target) =>
+            val meta = GpuOverrides.wrapExpr(VariantGet(
+              BoundReference(0, VariantType, nullable = true), Literal(path), target,
+              failOnError = false, timeZoneId = Some("UTC")), conf, None)
+            meta.tagForGpu()
+            withClue(s"available=$available $path") { assert(meta.canThisBeReplaced) }
+            meta.convertToGpu().asInstanceOf[GpuVariantGet]
+        }
+        assert((gets.head.getCombiner() == gets(1).getCombiner()) == available)
+      }
+    } finally {
+      GpuVariantGet.multiFieldCudfAvailableOverride = previous
     }
   }
 
