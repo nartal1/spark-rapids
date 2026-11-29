@@ -75,9 +75,11 @@ case class GpuVariantGetMeta(
       willNotWorkOnGpu("cuDF Java lacks the Variant status extraction APIs " +
         "(VariantUtils.getVariantFieldValueWithStatus and castVariantValue)")
     } else if (expr.targetType.isInstanceOf[DecimalType] &&
+        !GpuVariantGet.isVariantTypedDecimalCudfAvailable &&
         !GpuVariantGet.isVariantDecimalCudfAvailable) {
       willNotWorkOnGpu("decimal targets need VariantUtils.castVariantValueWithStatus and " +
-        "VariantOperationStatus.ROW_NULL, which this cuDF Java lacks")
+        "VariantOperationStatus.ROW_NULL, or the fused extraction with Spark decimal " +
+        "precisions, which this cuDF Java lacks")
     }
 
     if (!conf.isCpuBridgeEnabled) {
@@ -256,12 +258,34 @@ object GpuVariantGet extends Logging {
       }
     }
 
+  @volatile private var variantTypedDecimalCudfAvailable = false
+
+  // Lets tests force the fused decimal probe's answer; None asks cuDF.
+  @volatile private[rapids] var typedDecimalCudfAvailableOverride: Option[Boolean] = None
+
+  /**
+   * Whether the fused extraction decodes a decimal target as Spark's `try_variant_get` does
+   * (`VariantUtils.extractTypedVariantFields` with Spark decimal precisions): a stored decimal is
+   * rescaled with HALF_UP or is OVERFLOW, and with the TRY cast integers and booleans are
+   * converted too. Without it, decimal targets decode from the raw extraction through
+   * `GpuVariantDecimal`.
+   */
+  def isVariantTypedDecimalCudfAvailable: Boolean =
+    typedDecimalCudfAvailableOverride.getOrElse {
+      variantTypedDecimalCudfAvailable || {
+        val available = GpuVariantExtraction.hasTypedDecimalApis(loadCudfClass)
+        variantTypedDecimalCudfAvailable = available
+        available
+      }
+    }
+
   /**
    * How the fused extraction decodes `path` as `dt`, or None for a target that decodes from the
-   * raw value: a decimal, whose checks read the encoded precision and scale. Integer targets
-   * accept every encoded width, as `decodeAnyWidthInteger` does. With `coercion` enabled and a
-   * cuDF that has the TRY cast, values stored as another type are converted as Spark does, by
-   * cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`).
+   * raw value: a decimal when cuDF lacks Spark's decimal decode (see
+   * `isVariantTypedDecimalCudfAvailable`), whose checks then read the encoded precision and
+   * scale. Integer targets accept every encoded width, as `decodeAnyWidthInteger` does. With
+   * `coercion` enabled and a cuDF that has the TRY cast, values stored as another type are
+   * converted as Spark does, by cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`).
    */
   private[rapids] def typedTarget(
       path: String,
@@ -269,11 +293,11 @@ object GpuVariantGet extends Logging {
       coercion: VariantCoercion = VariantCoercion.Off)
       : Option[GpuVariantExtraction.TypedTarget] = {
     val tryCast = coercion.enabled && isVariantTryCastCudfAvailable
-    def target(dtype: DType, anyWidthInteger: Boolean = false) = {
+    def target(dtype: DType, anyWidthInteger: Boolean = false, decimalPrecision: Int = 0) = {
       val gpuCastSources =
         if (tryCast) GpuVariantCoercion.gpuCastSources(dt) else Set.empty[Int]
       Some(GpuVariantExtraction.TypedTarget(path, dtype, anyWidthInteger, tryCast,
-        gpuCastSources))
+        gpuCastSources, decimalPrecision))
     }
     dt match {
       case BooleanType => target(DType.BOOL8)
@@ -282,6 +306,9 @@ object GpuVariantGet extends Logging {
       case StringType => target(DType.STRING)
       case ByteType | ShortType | IntegerType | LongType =>
         target(integerDType(dt), anyWidthInteger = true)
+      case dec: DecimalType if GpuVariantDecimal.isSupportedTargetType(dec) &&
+          isVariantTypedDecimalCudfAvailable =>
+        target(DecimalUtil.createCudfDecimal(dec), decimalPrecision = dec.precision)
       case _ => None
     }
   }
@@ -308,8 +335,9 @@ object GpuVariantGet extends Logging {
    * needs Spark's CPU semantics, so that the caller evaluates the whole batch on the CPU.
    *
    * The batch stays on the GPU when every row is a SQL-null parent, a missing path, a Variant null,
-   * or a value one of the exact-type decoders accepts. Decimal targets are stricter: a missing path
-   * or Variant null also falls back (see `GpuVariantDecimal.decode`). Spark returns NULL for a
+   * or a value one of the exact-type decoders accepts. Decimal targets, which come here only
+   * with a cuDF that lacks the fused decimal decode, are stricter: a missing path or Variant null
+   * also falls back (see `GpuVariantDecimal.decode`). Spark returns NULL for a
    * Variant null whatever the target type, and no decoder accepts one. Extraction leaves the raw
    * value null only for ROW_NULL, MISSING_PATH and MALFORMED_VARIANT, and a decoder leaves a row
    * valid only when it decoded the row. Malformed bytes found during extraction, and rows that
@@ -443,15 +471,17 @@ object GpuVariantGet extends Logging {
    * whose mismatched rows still need the plugin's GPU cast, often none, or None when the field
    * needs the CPU. It decides from the final status counts what `isCovered` and
    * `decodeAnyWidthInteger` decide for a raw extraction: a row stays on the GPU when it decoded,
-   * has a SQL-null parent, is a missing path or is a Variant null, and for an integer or TRY cast
-   * target also when it overflows, which Spark's try cast returns as NULL. A type mismatch stays
-   * on the GPU only for a TRY cast target, when every mismatched row has a stored type that Spark
-   * converts to null or that the GPU cast converts (`GpuVariantCoercion.sourcesToCast`). Any other
-   * status needs Spark's semantics: an invalid conversion, malformed bytes, which Spark reports
-   * even in a try, or UNKNOWN_TYPE. The extraction reports UNKNOWN_TYPE exactly for the rows the
-   * raw extraction reports missing because a path step met a primitive type ID that Spark
-   * rejects, which is what the prefix probe looks for, so no probe runs. A status this code does
-   * not know also falls back. The Variant constructor check is the same as for a raw extraction.
+   * has a SQL-null parent, is a missing path or is a Variant null, and for an integer, Spark
+   * decimal or TRY cast target also when it overflows, which Spark's try cast returns as NULL. A
+   * type mismatch stays on the GPU only for a TRY cast target, when every mismatched row has a
+   * stored type that Spark converts to null or that the GPU cast converts
+   * (`GpuVariantCoercion.sourcesToCast`). Any other status needs Spark's semantics: an invalid
+   * conversion, malformed bytes, which Spark reports even in a try (for a decimal target also a
+   * stored decimal that Spark's `checkDecimal` rejects), or UNKNOWN_TYPE. The extraction
+   * reports UNKNOWN_TYPE exactly for the rows the raw extraction reports missing because a path
+   * step met a primitive type ID that Spark rejects, which is what the prefix probe looks for, so
+   * no probe runs. A status this code does not know also falls back. The Variant constructor
+   * check is the same as for a raw extraction.
    */
   private[rapids] def typedCoverage(
       extraction: GpuVariantExtraction.TypedExtraction): Option[Seq[Int]] =
@@ -462,7 +492,8 @@ object GpuVariantGet extends Logging {
       val mismatchId = VariantOperationStatus.TYPE_MISMATCH.getNativeId
       val statusesCovered = counts.indices.forall { id =>
         counts(id) == 0 || TypedCoveredStatuses(id) ||
-          (id == overflowId && (target.anyWidthInteger || target.sparkTryCast)) ||
+          (id == overflowId && (target.anyWidthInteger || target.sparkTryCast ||
+            target.sparkDecimalPrecision > 0)) ||
           (id == mismatchId && target.sparkTryCast)
       }
       // Only read when the statuses allow it, so a target without TRY cast never asks for them.

@@ -28,7 +28,11 @@ import com.nvidia.spark.rapids.Arm.withResource
 
 import org.apache.spark.sql.types.DecimalType
 
-/** Spark decimal TRY semantics over cuDF's exact decimal payload decoder. */
+/**
+ * Spark decimal TRY semantics over cuDF's exact decimal payload decoder, for a raw extraction.
+ * Decimal targets decode here only with a cuDF whose fused extraction lacks Spark decimal
+ * precisions; otherwise the fused extraction decodes them (see `GpuVariantGet.typedTarget`).
+ */
 private[rapids] object GpuVariantDecimal {
   // One small lookup/gather avoids multiple full-column header comparison/select pairs.
   private val SourcePrecisions = Array.tabulate(256) {
