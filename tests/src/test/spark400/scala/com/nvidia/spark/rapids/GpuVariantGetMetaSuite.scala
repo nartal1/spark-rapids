@@ -53,7 +53,8 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       val module = moduleClass.getField("MODULE$").get(null)
       Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
           "isVariantMultiFieldCudfAvailable", "isVariantIntegerDecodeCudfAvailable",
-          "isVariantTypedExtractionCudfAvailable", "isVariantTryCastCudfAvailable").foreach {
+          "isVariantTypedExtractionCudfAvailable", "isVariantTryCastCudfAvailable",
+          "isVariantTypedDecimalCudfAvailable").foreach {
           probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
@@ -347,11 +348,27 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!fixtureApis(classOf[TypedUtils], check = GpuVariantExtraction.hasTypedTryCastApis))
   }
 
+  test("the fused decimal probe needs the TRY cast and the Spark decimal precisions") {
+    // The cuDF on the test classpath provides them.
+    assert(GpuVariantExtraction.hasTypedDecimalApis(loadClass))
+    assert(!GpuVariantExtraction.hasTypedDecimalApis(_ => throw new ClassNotFoundException))
+    assert(!GpuVariantExtraction.hasTypedDecimalApis(_ => throw new NoClassDefFoundError))
+    // An older cuDF: without the stored types there is no TRY cast, and a fused extraction
+    // without either overload has no decimal precisions.
+    assert(!GpuVariantExtraction.hasTypedDecimalApis { name =>
+      if (name == "ai.rapids.cudf.VariantLogicalType") throw new ClassNotFoundException(name)
+      else loadClass(name)
+    })
+    assert(fixtureApis(classOf[TypedUtils], check = GpuVariantExtraction.hasTypedExtractionApis))
+    assert(!fixtureApis(classOf[TypedUtils], check = GpuVariantExtraction.hasTypedDecimalApis))
+  }
+
   test("try_variant_get converts other stored types on the GPU") {
     val conf = new RapidsConf(Map(
       RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
       RapidsConf.INCOMPATIBLE_OPS.key -> "true"))
-    Seq(StringType, DoubleType, IntegerType).foreach { target =>
+    val targets = Seq(StringType, DoubleType, IntegerType, DecimalType(10, 2), DecimalType(38, 38))
+    targets.foreach { target =>
       withClue(target) {
         val meta = GpuOverrides.wrapExpr(VariantGet(
           BoundReference(0, VariantType, nullable = true), Literal("$.a"), target,
@@ -360,6 +377,13 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
         assert(meta.canThisBeReplaced)
         val gpu = meta.convertToGpu().asInstanceOf[GpuVariantGet]
         assert(gpu.coercion == VariantCoercion.On)
+        // Decimals too take the fused extraction with the TRY cast.
+        val typed = GpuVariantGet.typedTargetIfAvailable(gpu.path, target, gpu.coercion)
+        assert(typed.exists(_.sparkTryCast))
+        target match {
+          case dt: DecimalType => assert(typed.get.sparkDecimalPrecision == dt.precision)
+          case _ => assert(typed.get.sparkDecimalPrecision == 0)
+        }
       }
     }
   }

@@ -1003,7 +1003,8 @@ def test_parquet_variant_try_get_decimal_guard_overflow(spark_tmp_path, v1_enabl
 
     def write(spark):
         # Decimal payloads, not JSON exponent literals (which parse_json encodes as doubles).
-        # Both signs fit the final decimal(38,0), but not its scale1 rounding intermediate.
+        # Both signs fit the final decimal(38,0), but not the scale1 rounding intermediate of the
+        # raw route; the fused decimal decode needs no intermediate, so no row needs the bridge.
         spark.sql("""
           SELECT id, to_variant_object(named_struct(
             'x', CAST(value AS DECIMAL(38,0)))) AS v
@@ -1025,7 +1026,7 @@ def test_parquet_variant_try_get_decimal_guard_overflow(spark_tmp_path, v1_enabl
     conf['spark.rapids.sql.metrics.level'] = 'DEBUG'
     assert_cpu_and_gpu_are_equal_collect_with_capture(
         do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=conf, require_non_empty=True,
-        gpu_plan_assertion=lambda cpu, gpu: _assert_decimal_bridge(gpu, True))
+        gpu_plan_assertion=lambda cpu, gpu: _assert_decimal_bridge(gpu, False))
 
 
 @incompat
@@ -1373,7 +1374,8 @@ def test_parquet_variant_combined_decimal_fields_stay_on_gpu(spark_tmp_path, com
 @pytest.mark.parametrize('combined', _combined_params)
 @pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
 def test_parquet_variant_combined_decimal_missing_falls_back_alone(spark_tmp_path, combined):
-    # The decimal field has a missing row, which needs the bridge; the other fields do not.
+    # The decimal field has a string and a double row, which need the bridge; the other fields
+    # do not. Its missing row and Variant null stay on the GPU.
     data_path = spark_tmp_path + '/VARIANT_COMBINED_DECIMAL_MISSING_PARQUET'
     _with_cpu_variant_session(lambda spark: _write_multi_field_variant_parquet(spark, data_path))
 
@@ -1972,5 +1974,219 @@ def test_variant_try_get_other_stored_type_errors_preserved(value, combined):
             'spark.rapids.sql.incompatibleOps.enabled': 'true',
             _combined_variant_get_key: str(combined).lower()}
     error = 'UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT' if value[4] == 0x48 else 'MALFORMED_VARIANT'
+    assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
+    assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), error)
+
+
+# try_variant_get to DECIMAL(p, s). cuDF decodes a stored decimal as Spark does (HALF_UP, null on
+# overflow) and converts integers and booleans with the TRY cast; objects, arrays and UUIDs are
+# null. Strings, doubles and floats need Java's BigDecimal, which the GPU casts do not match, and
+# dates, timestamps and binaries Spark's payload checks, so those keep the CPU bridge.
+_decimal_coercion_targets = [(1, 0), (9, 2), (18, 4), (19, 0), (38, 10), (38, 38)]
+
+_decimal_coercion_decimals = [
+    ('0.45', 2, 2), ('0.5', 1, 1), ('-0.5', 1, 1), ('0.15', 2, 2), ('-0.15', 2, 2),
+    ('1.005', 4, 3), ('-1.005', 4, 3), ('12.345', 5, 3), ('9.995', 4, 3), ('-9.995', 4, 3),
+    ('999999.995', 9, 3), ('9999999.995', 10, 3), ('123456789', 9, 0), ('-999999999', 9, 0),
+    ('0.000000001', 9, 9), ('9999999999999999.995', 19, 3), ('999999999999999999', 18, 0),
+    ('-999999999999999999', 18, 0), ('9223372036854775807', 19, 0),
+    ('-9223372036854775808', 19, 0), ('9999999999999999999', 19, 0),
+    ('12345678901234567890.1234567890', 30, 10), ('9' * 38, 38, 0), ('-' + '9' * 38, 38, 0),
+    ('0.' + '9' * 38, 38, 38), ('0.' + '0' * 37 + '5', 38, 38), ('-0.' + '0' * 37 + '5', 38, 38),
+    ('0', 1, 0), ('0.00', 3, 2)]
+
+
+def _decimal_coercion_sources():
+    """(source label, SQL expression) for every stored type a decimal target keeps on the GPU."""
+    sources = [('decimal', f"CAST('{d}' AS DECIMAL({p},{s}))")
+               for d, p, s in _decimal_coercion_decimals]
+    sources += [('tinyint', 'CAST(42 AS TINYINT)'), ('tinyint', 'CAST(-128 AS TINYINT)'),
+                ('smallint', 'CAST(300 AS SMALLINT)'), ('int', 'CAST(2147483647 AS INT)'),
+                ('int', 'CAST(-2147483648 AS INT)'), ('int', 'CAST(99999 AS INT)'),
+                ('bigint', 'CAST(0 AS BIGINT)'), ('bigint', 'CAST(-10 AS BIGINT)'),
+                ('bigint', 'CAST(1000000000 AS BIGINT)'),
+                ('bigint', 'CAST(9223372036854775807 AS BIGINT)'),
+                ('bigint', 'CAST(-9223372036854775808 AS BIGINT)'),
+                ('boolean', 'true'), ('boolean', 'false'),
+                ('object', "named_struct('a', 1)"), ('array', 'array(1, 2)')]
+    return sources
+
+
+def _decimal_name(p, s):
+    return f'x_decimal_{p}_{s}'
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('target', [f'{p}_{s}' for p, s in _decimal_coercion_targets] + ['all'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_decimal_targets_on_gpu(spark_tmp_path, target, combined):
+    # Decimals with HALF_UP ties and overflow before and after rounding, integers, booleans,
+    # objects, arrays, a Variant null, a missing path and a SQL null: no batch needs the bridge.
+    data_path = spark_tmp_path + '/VARIANT_DECIMAL_COERCION_PARQUET'
+    _with_cpu_variant_session(lambda spark: _write_coercion_variant_parquet(
+        spark, data_path, _decimal_coercion_sources()))
+    targets = _decimal_coercion_targets if target == 'all' else \
+        [tuple(int(x) for x in target.split('_'))]
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr('id', 'src', *[
+            f"try_variant_get(v, '$.x', 'decimal({p},{s})') AS {_decimal_name(p, s)}"
+            for p, s in targets]).orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_coercion_conf(combined),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_decimal_mixed_batches_on_gpu(spark_tmp_path, combined):
+    # Decimal fields that drifted to integers, booleans, objects and Variant nulls, with missing
+    # rows and HALF_UP ties, read beside integer, string and boolean fields over 3 partitions.
+    data_path = spark_tmp_path + '/VARIANT_DECIMAL_DRIFT_PARQUET'
+
+    def write(spark):
+        spark.sql("""
+          SELECT id, CASE WHEN id % 13 = 0 THEN parse_json('{"i":1}') ELSE to_variant_object(
+            named_struct(
+              'd', CASE WHEN id % 10 = 3 THEN CAST(id * 37 AS VARIANT)
+                        WHEN id % 10 = 7 THEN CAST(id % 3 = 0 AS VARIANT)
+                        WHEN id % 50 = 11 THEN parse_json('null')
+                        WHEN id % 50 = 19 THEN to_variant_object(named_struct('z', id))
+                        ELSE CAST(CAST(id / 8 - 60 AS DECIMAL(12, 3)) AS VARIANT) END,
+              'e', CASE WHEN id % 7 = 1 THEN CAST(CAST(id * 1000000007 AS DECIMAL(20, 0))
+                                                  AS VARIANT)
+                        WHEN id % 7 = 2 THEN CAST(CAST(id AS SMALLINT) AS VARIANT)
+                        ELSE CAST(CAST(id / 3 - 300 AS DECIMAL(38, 20)) AS VARIANT) END,
+              'i', CAST(id AS VARIANT),
+              's', CAST(CAST(id - 1000 AS STRING) AS VARIANT),
+              'b', CAST(id % 2 = 0 AS VARIANT))) END AS v
+          FROM range(2000)
+          UNION ALL SELECT 2000, CAST(NULL AS VARIANT)
+          UNION ALL SELECT 2001, parse_json('{}')
+        """).repartition(3).write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id',
+            "try_variant_get(v, '$.d', 'decimal(9,2)') AS d_9_2",
+            "try_variant_get(v, '$.d', 'decimal(1,0)') AS d_1_0",
+            "try_variant_get(v, '$.d', 'decimal(38,38)') AS d_38_38",
+            "try_variant_get(v, '$.e', 'decimal(9,2)') AS e_9_2",
+            "try_variant_get(v, '$.e', 'decimal(18,4)') AS e_18_4",
+            "try_variant_get(v, '$.e', 'decimal(38,10)') AS e_38_10",
+            "try_variant_get(v, '$.e', 'decimal(19,0)') AS e_19_0",
+            "try_variant_get(v, '$.i', 'int') AS i_int",
+            "try_variant_get(v, '$.i', 'decimal(5,1)') AS i_5_1",
+            "try_variant_get(v, '$.s', 'bigint') AS s_bigint",
+            "try_variant_get(v, '$.b', 'boolean') AS b_boolean",
+            "try_variant_get(v, '$.b', 'decimal(1,0)') AS b_1_0").orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_coercion_conf(combined),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
+
+
+# Pairs with a decimal target that keep the CPU bridge: (SQL expression, decimal target).
+_decimal_bridge_params = [
+    # Spark parses a string with java.math.BigDecimal: exponents, surrounding whitespace, a
+    # sign, any Unicode digits; the GPU parse differs for some of these.
+    pytest.param("'1.5'", (9, 2), id='string-1.5'),
+    pytest.param("'1e2'", (9, 2), id='string-1e2'),
+    pytest.param("'1.5E-3'", (38, 10), id='string-1.5E-3'),
+    pytest.param("' 1.5 '", (9, 2), id='string-spaces'),
+    pytest.param("'+'", (9, 2), id='string-plus'),
+    pytest.param("'.'", (9, 2), id='string-point'),
+    pytest.param("''", (9, 2), id='string-empty'),
+    pytest.param("'12.345'", (1, 0), id='string-overflow'),
+    pytest.param("'0.125'", (18, 2), id='string-half-up'),
+    pytest.param("'\u0661\u0662'", (9, 2), id='string-arabic-digits'),
+    pytest.param("'+980.452013675E-12'", (28, 10), id='string-exponent-rounding'),
+    # Spark converts the digits of Double.toString; the GPU cast does not.
+    pytest.param("CAST('0.1' AS DOUBLE)", (9, 2), id='double-0.1'),
+    pytest.param("CAST('1.0E20' AS DOUBLE)", (9, 2), id='double-overflow'),
+    pytest.param("CAST('1.005' AS DOUBLE)", (9, 2), id='double-1.005'),
+    pytest.param("CAST('NaN' AS DOUBLE)", (9, 2), id='double-nan'),
+    pytest.param("CAST('Infinity' AS DOUBLE)", (38, 10), id='double-inf'),
+    pytest.param("CAST('5.417633169827369E-4' AS DOUBLE)", (38, 37), id='double-digits'),
+    pytest.param("CAST('0.1' AS FLOAT)", (18, 18), id='float-0.1'),
+    pytest.param("CAST('1.1' AS FLOAT)", (9, 2), id='float-1.1'),
+    # Spark reads the payload of these before it decides on null; a timestamp is castable.
+    pytest.param("DATE'2024-01-02'", (9, 2), id='date'),
+    pytest.param("TIMESTAMP'2024-01-02 03:04:05'", (18, 4), id='timestamp'),
+    pytest.param("TIMESTAMP_NTZ'2024-01-02 03:04:05'", (9, 2), id='timestamp_ntz'),
+    pytest.param("CAST('ab' AS BINARY)", (9, 2), id='binary'),
+]
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('expr,target', _decimal_bridge_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_decimal_targets_use_cpu_bridge(spark_tmp_path, expr, target, combined):
+    # Only the pair needs the bridge: the other rows are a decimal, an integer, a Variant null, a
+    # missing path and a SQL null, which stay on the GPU without it (see above).
+    data_path = spark_tmp_path + '/VARIANT_DECIMAL_BRIDGE_PARQUET'
+    sources = [('decimal', "CAST('1.25' AS DECIMAL(5,2))"), ('pair', expr),
+               ('bigint', 'CAST(7 AS BIGINT)')]
+    _with_cpu_variant_session(
+        lambda spark: _write_coercion_variant_parquet(spark, data_path, sources))
+    p, s = target
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id', f"try_variant_get(v, '$.x', 'decimal({p},{s})') AS x",
+            "try_variant_get(v, '$.z', 'decimal(9,2)') AS z").orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_coercion_conf(combined),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, True))
+
+
+def _short_string_array_bytes(text):
+    # [text] with a short string element.
+    data = text.encode('utf-8')
+    payload = bytes([(len(data) << 2) | 1]) + data
+    return bytes([3, 1, 0, len(payload)]) + payload
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('value,error', [
+    # Decimals that Spark's checkDecimal rejects: more digits or a larger scale than the width
+    # allows, and a truncated value. cuDF reports them malformed, so the bridge raises.
+    pytest.param(_decimal_array_bytes(4, 0, 1234567890), 'MALFORMED_VARIANT', id='decimal4-10'),
+    pytest.param(_decimal_array_bytes(4, 10, 1), 'MALFORMED_VARIANT', id='decimal4-scale10'),
+    pytest.param(_decimal_array_bytes(8, 0, 10 ** 18), 'MALFORMED_VARIANT', id='decimal8-19'),
+    pytest.param(_decimal_array_bytes(16, 0, 10 ** 38), 'MALFORMED_VARIANT', id='decimal16-39'),
+    pytest.param(bytes([3, 1, 0, 4, 32, 1, 5, 0]), 'MALFORMED_VARIANT', id='truncated'),
+    # Spark's BigDecimal parse and rescale throw for an exponent they cannot represent, even
+    # in a try; the string keeps the bridge, which raises the same error.
+    pytest.param(_short_string_array_bytes('1e2147483647'), 'java.lang.ArithmeticException',
+                 id='string-huge-exponent'),
+])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_decimal_errors_preserved(value, error, combined):
+    from pyspark.sql.types import VariantVal
+
+    def do_it(spark):
+        rows = [(VariantVal(_decimal_array_bytes(4, 2, 125), b'\x01\x00\x00'),),
+                (VariantVal(value, b'\x01\x00\x00'),)]
+        return spark.createDataFrame(rows, 'v variant').selectExpr(
+            "try_variant_get(v, '$[0]', 'decimal(9,2)') AS x",
+            "try_variant_get(v, '$[0]', 'decimal(38,10)') AS y").collect()
+
+    conf = {'spark.sql.adaptive.enabled': 'false',
+            'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            _combined_variant_get_key: str(combined).lower()}
     assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
     assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), error)

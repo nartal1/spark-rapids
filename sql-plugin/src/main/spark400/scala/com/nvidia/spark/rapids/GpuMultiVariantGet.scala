@@ -327,8 +327,9 @@ private[rapids] object GpuVariantMultiExtraction {
       targets: Seq[GpuVariantExtraction.TypedTarget]): Seq[GpuVariantExtraction.TypedTarget] = {
     targets.sortBy { t =>
       (GpuVariantGet.supportedPathSteps(t.path).getOrElse(Seq(t.path)),
-        (t.dtype.getTypeId.getNativeId, t.dtype.getScale, t.anyWidthInteger))
-    }(Ordering.Tuple2(stepOrdering, Ordering[(Int, Int, Boolean)]))
+        (t.dtype.getTypeId.getNativeId, t.dtype.getScale, t.anyWidthInteger,
+          t.sparkDecimalPrecision))
+    }(Ordering.Tuple2(stepOrdering, Ordering[(Int, Int, Boolean, Int)]))
   }
 
   /**
