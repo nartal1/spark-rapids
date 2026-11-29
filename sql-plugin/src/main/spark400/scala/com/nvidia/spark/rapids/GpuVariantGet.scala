@@ -89,15 +89,21 @@ case class GpuVariantGetMeta(
     val path = GpuVariantGet.parseSupportedPath(expr.path).get
     val cpuFallback = expr.copy(
       child = BoundReference(0, expr.child.dataType, expr.child.nullable))
-    GpuVariantGet(lhs, path, expr.targetType, cpuFallback)
+    GpuVariantGet(lhs, path, expr.targetType, cpuFallback, VariantCoercion.On)
   }
 }
 
+/**
+ * `try_variant_get` of one path. `coercion` says how a value stored as another type than
+ * `dataType` is converted on the GPU; with `VariantCoercion.Off` every batch with such a value is
+ * evaluated on the CPU.
+ */
 case class GpuVariantGet(
     child: Expression,
     path: String,
     override val dataType: DataType,
-    cpuFallback: VariantGet)
+    cpuFallback: VariantGet,
+    coercion: VariantCoercion = VariantCoercion.Off)
   extends GpuUnaryExpression
   with GpuCombinable
   with Retryable
@@ -131,7 +137,7 @@ case class GpuVariantGet(
     if (!GpuVariantExtraction.supportsLayout(input.getBase)) {
       GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
     } else {
-      GpuVariantGet.typedTargetIfAvailable(path, dataType) match {
+      GpuVariantGet.typedTargetIfAvailable(path, dataType, coercion) match {
         case Some(target) =>
           GpuVariantExtraction.withTypedExtraction(input.getBase, target,
               GpuVariantGet.UnrecognizedPrimitiveTypeMask)(GpuVariantGet.decodeTypedField)
@@ -231,16 +237,44 @@ object GpuVariantGet extends Logging {
       }
     }
 
+  @volatile private var variantTryCastCudfAvailable = false
+
+  // Lets tests force the TRY cast probe's answer; None asks cuDF.
+  @volatile private[rapids] var tryCastCudfAvailableOverride: Option[Boolean] = None
+
+  /**
+   * Whether the fused extraction also converts a value stored as another type as Spark's TRY
+   * cast does, and returns the stored type of each row it leaves TYPE_MISMATCH. Without it, a
+   * batch with any such row is evaluated on the CPU.
+   */
+  def isVariantTryCastCudfAvailable: Boolean =
+    tryCastCudfAvailableOverride.getOrElse {
+      variantTryCastCudfAvailable || {
+        val available = GpuVariantExtraction.hasTypedTryCastApis(loadCudfClass)
+        variantTryCastCudfAvailable = available
+        available
+      }
+    }
+
   /**
    * How the fused extraction decodes `path` as `dt`, or None for a target that decodes from the
    * raw value: a decimal, whose checks read the encoded precision and scale. Integer targets
-   * accept every encoded width, as `decodeAnyWidthInteger` does.
+   * accept every encoded width, as `decodeAnyWidthInteger` does. With `coercion` enabled and a
+   * cuDF that has the TRY cast, values stored as another type are converted as Spark does, by
+   * cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`).
    */
   private[rapids] def typedTarget(
       path: String,
-      dt: DataType): Option[GpuVariantExtraction.TypedTarget] = {
-    def target(dtype: DType, anyWidthInteger: Boolean = false) =
-      Some(GpuVariantExtraction.TypedTarget(path, dtype, anyWidthInteger))
+      dt: DataType,
+      coercion: VariantCoercion = VariantCoercion.Off)
+      : Option[GpuVariantExtraction.TypedTarget] = {
+    val tryCast = coercion.enabled && isVariantTryCastCudfAvailable
+    def target(dtype: DType, anyWidthInteger: Boolean = false) = {
+      val gpuCastSources =
+        if (tryCast) GpuVariantCoercion.gpuCastSources(dt) else Set.empty[Int]
+      Some(GpuVariantExtraction.TypedTarget(path, dtype, anyWidthInteger, tryCast,
+        gpuCastSources))
+    }
     dt match {
       case BooleanType => target(DType.BOOL8)
       case FloatType => target(DType.FLOAT32)
@@ -255,8 +289,10 @@ object GpuVariantGet extends Logging {
   /** `typedTarget` when this cuDF has the fused extraction, else None. */
   private[rapids] def typedTargetIfAvailable(
       path: String,
-      dt: DataType): Option[GpuVariantExtraction.TypedTarget] =
-    if (isVariantTypedExtractionCudfAvailable) typedTarget(path, dt) else None
+      dt: DataType,
+      coercion: VariantCoercion = VariantCoercion.Off)
+      : Option[GpuVariantExtraction.TypedTarget] =
+    if (isVariantTypedExtractionCudfAvailable) typedTarget(path, dt, coercion) else None
 
   /** Whether extractions over the same input can be combined into one multi-path call. */
   def isVariantMultiFieldCudfAvailable: Boolean = multiFieldCudfAvailableOverride.getOrElse {
@@ -387,36 +423,60 @@ object GpuVariantGet extends Logging {
 
   /**
    * The decoded value of a fused extraction as an owning column, or None when any row needs
-   * Spark's CPU semantics, so that the caller evaluates the field on the CPU. See
-   * `isTypedCovered`.
+   * Spark's CPU semantics, so that the caller evaluates the field on the CPU. Mismatched rows
+   * that the plugin's GPU cast converts are converted here. See `typedCoverage`.
    */
   private[rapids] def decodeTypedField(
       extraction: GpuVariantExtraction.TypedExtraction): Option[ColumnVector] =
     NvtxRegistry.VARIANT_DECODE {
-      if (isTypedCovered(extraction)) Some(extraction.getValue.incRefCount()) else None
+      typedCoverage(extraction).map { sources =>
+        if (sources.isEmpty) {
+          extraction.getValue.incRefCount()
+        } else {
+          GpuVariantCoercion.convertMismatched(extraction, sources)
+        }
+      }
     }
 
   /**
-   * Whether a fused extraction gives Spark's result for every row. It decides from the final
-   * status counts what `isCovered` and `decodeAnyWidthInteger` decide for a raw extraction: a row
-   * stays on the GPU when it decoded, has a SQL-null parent, is a missing path or is a Variant
-   * null, and for an integer target also when it overflows, which Spark's try cast returns as
-   * NULL. Any other status needs Spark's semantics: a type mismatch, an invalid conversion,
-   * malformed bytes, or UNKNOWN_TYPE. The extraction reports UNKNOWN_TYPE exactly for the rows
-   * the raw extraction reports missing because a path step met a primitive type ID that Spark
+   * Whether a fused extraction gives Spark's result for every row: Some with the stored types
+   * whose mismatched rows still need the plugin's GPU cast, often none, or None when the field
+   * needs the CPU. It decides from the final status counts what `isCovered` and
+   * `decodeAnyWidthInteger` decide for a raw extraction: a row stays on the GPU when it decoded,
+   * has a SQL-null parent, is a missing path or is a Variant null, and for an integer or TRY cast
+   * target also when it overflows, which Spark's try cast returns as NULL. A type mismatch stays
+   * on the GPU only for a TRY cast target, when every mismatched row has a stored type that Spark
+   * converts to null or that the GPU cast converts (`GpuVariantCoercion.sourcesToCast`). Any other
+   * status needs Spark's semantics: an invalid conversion, malformed bytes, which Spark reports
+   * even in a try, or UNKNOWN_TYPE. The extraction reports UNKNOWN_TYPE exactly for the rows the
+   * raw extraction reports missing because a path step met a primitive type ID that Spark
    * rejects, which is what the prefix probe looks for, so no probe runs. A status this code does
    * not know also falls back. The Variant constructor check is the same as for a raw extraction.
    */
-  private[rapids] def isTypedCovered(
-      extraction: GpuVariantExtraction.TypedExtraction): Boolean =
+  private[rapids] def typedCoverage(
+      extraction: GpuVariantExtraction.TypedExtraction): Option[Seq[Int]] =
     NvtxRegistry.VARIANT_COVERAGE {
       val counts = extraction.statusCounts
+      val target = extraction.target
       val overflowId = VariantOperationStatus.OVERFLOW.getNativeId
-      counts.indices.forall { id =>
+      val mismatchId = VariantOperationStatus.TYPE_MISMATCH.getNativeId
+      val statusesCovered = counts.indices.forall { id =>
         counts(id) == 0 || TypedCoveredStatuses(id) ||
-          (id == overflowId && extraction.target.anyWidthInteger)
-      } && (extraction.parentNullCount == extraction.rowCount ||
-        !extraction.failsVariantConstructor())
+          (id == overflowId && (target.anyWidthInteger || target.sparkTryCast)) ||
+          (id == mismatchId && target.sparkTryCast)
+      }
+      // Only read when the statuses allow it, so a target without TRY cast never asks for them.
+      def sourcesToCast: Option[Seq[Int]] =
+        if (counts.lift(mismatchId).getOrElse(0L) == 0) Some(Seq.empty)
+        else GpuVariantCoercion.sourcesToCast(extraction)
+      if (statusesCovered) {
+        sourcesToCast.filter { _ =>
+          extraction.parentNullCount == extraction.rowCount ||
+            !extraction.failsVariantConstructor()
+        }
+      } else {
+        None
+      }
     }
 
   /** Bit `i` set for each primitive type ID `i` in `ids`, which are 0 to 63. */
