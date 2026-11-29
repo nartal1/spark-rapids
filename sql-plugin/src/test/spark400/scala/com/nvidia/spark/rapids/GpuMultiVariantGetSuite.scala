@@ -384,6 +384,14 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     try f finally GpuVariantGet.typedExtractionCudfAvailableOverride = previous
   }
 
+  // Whether decimal targets use the fused extraction (Spark decimal precisions), when the fused
+  // extraction is used at all.
+  private def withTypedDecimal[T](enabled: Boolean)(f: => T): T = {
+    val previous = GpuVariantGet.typedDecimalCudfAvailableOverride
+    GpuVariantGet.typedDecimalCudfAvailableOverride = Some(enabled)
+    try f finally GpuVariantGet.typedDecimalCudfAvailableOverride = previous
+  }
+
   test("the cuDF on the test classpath has the fused extraction") {
     // Otherwise the fused tests below would compare the raw path with itself.
     assert(GpuVariantExtraction.hasTypedExtractionApis(
@@ -410,11 +418,14 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
       "empty batch" -> (Seq.empty[Option[Array[Byte]]], fields))
     cases.foreach { case (name, (input, fs)) =>
       withClue(name) {
-        def run(typed: Boolean): (Seq[Seq[Any]], Seq[Seq[Int]]) = withTypedExtraction(typed) {
-          val cpuCalls = mutable.ArrayBuffer[Seq[Int]]()
-          val values = evaluateWithHook(input, fs)(cpuCalls += _)
-          (values, cpuCalls.toSeq)
-        }
+        // Decimals keep the raw route in both runs: the fused decimal decode covers missing
+        // paths, which the raw route sends to the CPU (see the decimal test below).
+        def run(typed: Boolean): (Seq[Seq[Any]], Seq[Seq[Int]]) =
+          withTypedDecimal(false)(withTypedExtraction(typed) {
+            val cpuCalls = mutable.ArrayBuffer[Seq[Int]]()
+            val values = evaluateWithHook(input, fs)(cpuCalls += _)
+            (values, cpuCalls.toSeq)
+          })
         val (fusedValues, fusedCpu) = run(typed = true)
         val (rawValues, rawCpu) = run(typed = false)
         assert(fusedCpu == rawCpu)
@@ -438,20 +449,23 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
   test("without the fused API every field goes through the raw extraction") {
     val fs = Seq(Field("$.a.b", IntegerType), Field("$.s", StringType),
       Field("$.n", DecimalType(10, 2)), Field("$.y", BooleanType))
-    def routes(typed: Boolean): (Seq[String], Seq[String]) = withTypedExtraction(typed) {
-      val raw = mutable.ArrayBuffer[String]()
-      val fused = mutable.ArrayBuffer[String]()
-      evaluateWithHook(rows, fs, (extraction, dt) => {
-        raw += extraction.path
-        GpuVariantGet.decodeVariantField(extraction, dt)
-      }, extraction => {
-        fused += extraction.path
-        GpuVariantGet.decodeTypedField(extraction)
-      })(_ => ())
-      (raw.toSeq, fused.toSeq)
-    }
-    // Decimals keep the raw extraction, whose checks read the encoded precision and scale.
-    assert(routes(typed = true) == (Seq("$.n"), Seq("$.a.b", "$.s", "$.y")))
+    def routes(typed: Boolean, decimal: Boolean = true): (Seq[String], Seq[String]) =
+      withTypedDecimal(decimal)(withTypedExtraction(typed) {
+        val raw = mutable.ArrayBuffer[String]()
+        val fused = mutable.ArrayBuffer[String]()
+        evaluateWithHook(rows, fs, (extraction, dt) => {
+          raw += extraction.path
+          GpuVariantGet.decodeVariantField(extraction, dt)
+        }, extraction => {
+          fused += extraction.path
+          GpuVariantGet.decodeTypedField(extraction)
+        })(_ => ())
+        (raw.toSeq, fused.toSeq)
+      })
+    // Decimals take the fused extraction when cuDF decodes Spark decimals; otherwise they keep
+    // the raw extraction, whose checks read the encoded precision and scale.
+    assert(routes(typed = true) == (Seq.empty, Seq("$.a.b", "$.n", "$.s", "$.y")))
+    assert(routes(typed = true, decimal = false) == (Seq("$.n"), Seq("$.a.b", "$.s", "$.y")))
     assert(routes(typed = false) == (Seq("$.a.b", "$.n", "$.s", "$.y"), Seq.empty))
     // The single expression takes the same routes, with the same results.
     fs.foreach { field =>
@@ -490,7 +504,7 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   test("fused fields consult only the input checks, once per batch, and no prefix probe") {
     // The same fields as the raw test below: every one has missing rows, and $[0] needs the
-    // metadata header check. The decimal shares the batch's checks through the raw route.
+    // metadata header check. The decimal shares the batch's checks through the fused route.
     val checks = mutable.Set[GpuVariantExtraction.BatchChecks]()
     val fs = Seq(Field("$.a.b", IntegerType), Field("$.a.c", StringType),
       Field("$[0]", IntegerType), Field("$.x.y", IntegerType), Field("$.a.b", LongType),
@@ -526,6 +540,9 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
             fields.map(f => (f.path, f.dataType)), 16, DefaultExtraBytes, (extraction, dt) => {
               checks += extraction.checks
               GpuVariantGet.decodeVariantField(extraction, dt)
+            }, extraction => {
+              checks += extraction.checks
+              GpuVariantGet.decodeTypedField(extraction)
             }) { slots =>
           cpuCalls += 1
           // The CPU sees the same slice.
@@ -590,8 +607,12 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(cpuCalls(clean).isEmpty)
     // A heterogeneous field falls back alone.
     assert(cpuCalls(clean :+ Field("$.h", IntegerType)) == Seq(Seq(3)))
-    // A decimal with missing rows falls back alone, while missing rows keep others on the GPU.
-    assert(cpuCalls(Field("$.n", DecimalType(10, 2)) +: clean) == Seq(Seq(0)))
+    // A decimal with missing rows stays on the GPU; with a cuDF that lacks the fused decimal
+    // decode, it falls back alone, while missing rows keep the others on the GPU.
+    assert(cpuCalls(Field("$.n", DecimalType(10, 2)) +: clean).isEmpty)
+    withTypedDecimal(false) {
+      assert(cpuCalls(Field("$.n", DecimalType(10, 2)) +: clean) == Seq(Seq(0)))
+    }
     // Two uncovered fields share one call, and so does a group where every field falls back.
     assert(cpuCalls(Seq(Field("$.h", IntegerType), Field("$.a.b", IntegerType),
       Field("$.b", StringType))) == Seq(Seq(0, 2)))
@@ -1328,5 +1349,95 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     import GpuVariantMultiExtraction.typedBytesPerRow
     assert(typedBytesPerRow(DType.INT64, sparkTryCast = true) == 18)
     assert(typedBytesPerRow(DType.STRING, sparkTryCast = true) == 14)
+    // A decimal plans its storage width.
+    assert(typedBytesPerRow(DType.create(DType.DTypeEnum.DECIMAL32, -2), true) == 14)
+    assert(typedBytesPerRow(DType.create(DType.DTypeEnum.DECIMAL128, -10), true) == 26)
+  }
+
+  test("decimal fields stay on the GPU with missing paths, nulls and integers, combined or not") {
+    val coerce = VariantCoercion.On
+    // $.n decimals at three targets, overflowing (1,0); $.b integers, Variant nulls and missing
+    // rows; $.y booleans, which overflow (38,38); $.a objects, Variant nulls and missing rows,
+    // which are null; $.d arrays. $.x doubles and $.h strings and integers need Spark's parse,
+    // so only they go to the CPU.
+    val fs = Seq(Field("$.n", DecimalType(10, 2)), Field("$.n", DecimalType(1, 0)),
+      Field("$.n", DecimalType(38, 38)), Field("$.b", DecimalType(9, 2)),
+      Field("$.y", DecimalType(38, 38)), Field("$.y", DecimalType(18, 4)),
+      Field("$.x", DecimalType(9, 2)), Field("$.a", DecimalType(18, 4)),
+      Field("$.h", DecimalType(9, 2)), Field("$.d", DecimalType(19, 0)),
+      Field("$.missing", DecimalType(38, 10)))
+    val cpuSlots = Seq(6, 8)
+    Seq(1, 16).foreach { maxPaths =>
+      withClue(s"maxPathsPerCall=$maxPaths") {
+        val calls = mutable.ArrayBuffer[Seq[Int]]()
+        val values = withResource(variantColumn(rows)) { variant =>
+          withResource(GpuVariantMultiExtraction.evaluate(variant,
+              fs.map(f => (f.path, f.dataType)), maxPaths, DefaultExtraBytes,
+              coercion = coerce) { slots =>
+            calls += slots
+            val children = slots.map { i =>
+              withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
+                ColumnVector.fromScalar(s, rows.length)
+              }
+            }
+            withResource(children)(c => ColumnVector.makeStruct(rows.length, c: _*))
+          }) { result =>
+            fs.indices.map { i =>
+              withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
+            }
+          }
+        }
+        assert(calls.toSeq == Seq(cpuSlots))
+        fs.indices.filterNot(cpuSlots.contains).foreach { i =>
+          withClue(fs(i))(assert(values(i) == sparkValues(rows, fs(i))))
+        }
+        assert(values.head.map(Option(_).map(_.toString).orNull) ==
+          Seq("123.45", "-0.50", "1.00", null, null, "0.10"))
+        assert(values(3).map(Option(_).map(_.toString).orNull) ==
+          Seq("300.00", "5.00", null, null, null, "-32000.00"))
+      }
+    }
+    // Without coercion the fields of other stored types also need the CPU; with a cuDF that
+    // lacks the fused decimal decode every field here does, since each has missing rows.
+    def cpuCalls(coercion: VariantCoercion): Seq[Seq[Int]] = {
+      val calls = mutable.ArrayBuffer[Seq[Int]]()
+      withResource(variantColumn(rows)) { variant =>
+        withResource(GpuVariantMultiExtraction.evaluate(variant,
+            fs.map(f => (f.path, f.dataType)), 16, DefaultExtraBytes, coercion = coercion) {
+          slots =>
+            calls += slots
+            val children = slots.map { i =>
+              withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
+                ColumnVector.fromScalar(s, rows.length)
+              }
+            }
+            withResource(children)(c => ColumnVector.makeStruct(rows.length, c: _*))
+        })(_ => ())
+      }
+      calls.toSeq
+    }
+    assert(cpuCalls(VariantCoercion.Off) == Seq(Seq(3, 4, 5, 6, 7, 8, 9)))
+    withTypedDecimal(false) {
+      assert(cpuCalls(coerce) == Seq(fs.indices))
+    }
+    // The expressions give Spark's results, combined and single, including the CPU fields.
+    withBatch(rows) { batch =>
+      val expression = GpuMultiVariantGet(inputRef, fs.map(_.spec))(16, DefaultExtraBytes, coerce)
+      withResource(expression.columnarEval(batch)) { result =>
+        fs.zipWithIndex.foreach { case (field, i) =>
+          withClue(field) {
+            val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
+              hostValues(child, field.dataType)
+            }
+            val single = withResource(GpuVariantGet(inputRef, field.path, field.dataType,
+                field.cpu, coerce).columnarEval(batch)) { col =>
+              hostValues(col.getBase, field.dataType)
+            }
+            assert(combined == sparkValues(rows, field))
+            assert(single == combined)
+          }
+        }
+      }
+    }
   }
 }
