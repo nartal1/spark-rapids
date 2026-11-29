@@ -161,6 +161,44 @@ private[rapids] object GpuVariantExtraction {
     }
   }
 
+  /**
+   * The Spark decimal targets plus Java 17's text of DOUBLE and FLOAT values read as STRING: a
+   * static `extractTypedVariantFields(ColumnView, String[], DType[], TypedExtractOptions)`
+   * returning one result per path, whose options builder takes every option the other overloads
+   * take and `withSparkFloatToString(SparkFloatToString)`, with `SparkFloatToString.JAVA17`.
+   */
+  def hasTypedFloatToStringApis(loadClass: String => Class[_]): Boolean = {
+    hasTypedDecimalApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val result = loadClass("ai.rapids.cudf.VariantOperationResult")
+        val options = loadClass("ai.rapids.cudf.VariantUtils$TypedExtractOptions")
+        val builder = loadClass("ai.rapids.cudf.VariantUtils$TypedExtractOptions$Builder")
+        val format = loadClass("ai.rapids.cudf.VariantUtils$SparkFloatToString")
+        val extract = utils.getMethod("extractTypedVariantFields", classOf[ColumnView],
+          classOf[Array[String]], classOf[Array[DType]], options)
+        val flags = classOf[Array[Boolean]]
+        val setters = Seq(
+          builder.getMethod("withAnyWidthInteger", flags),
+          builder.getMethod("withSparkTryCast", flags),
+          builder.getMethod("withSparkDecimalPrecisions", classOf[Array[Int]]),
+          builder.getMethod("withUnknownTypeMask", java.lang.Long.TYPE),
+          builder.getMethod("withStatus", java.lang.Boolean.TYPE),
+          builder.getMethod("withSourceTypes", java.lang.Boolean.TYPE),
+          builder.getMethod("withSparkFloatToString", format))
+        extract.getReturnType == java.lang.reflect.Array.newInstance(result, 0).getClass &&
+          Modifier.isStatic(extract.getModifiers) &&
+          Modifier.isStatic(options.getMethod("builder").getModifiers) &&
+          setters.forall(_.getReturnType == builder) &&
+          builder.getMethod("build").getReturnType == options &&
+          format.getField("JAVA17").getType == format
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: NoSuchFieldException |
+            _: LinkageError => false
+      }
+    }
+  }
+
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
       val utils = loadClass("ai.rapids.cudf.VariantUtils")
@@ -344,6 +382,12 @@ private[rapids] object GpuVariantExtraction {
    * Spark's `decimal(p, s)`: a stored decimal is rescaled with HALF_UP, and one that does not fit
    * is OVERFLOW; with `sparkTryCast`, integers and booleans are converted too. Zero keeps cuDF's
    * plain decimal decode.
+   *
+   * `java17FloatText`, for a STRING target with `sparkTryCast`, has cuDF also convert a value
+   * stored as DOUBLE or FLOAT, to the text of Java 17's `Double.toString` or `Float.toString`,
+   * which is what Spark prints on Java 17 and 18 only (see `GpuVariantGet.isJava17FloatTextJvm`).
+   * cuDF takes this option per call: it applies to every STRING target with `sparkTryCast` of a
+   * call that has a target with this flag.
    */
   case class TypedTarget(
       path: String,
@@ -351,11 +395,15 @@ private[rapids] object GpuVariantExtraction {
       anyWidthInteger: Boolean,
       sparkTryCast: Boolean = false,
       gpuCastSources: Set[Int] = Set.empty,
-      sparkDecimalPrecision: Int = 0) {
+      sparkDecimalPrecision: Int = 0,
+      java17FloatText: Boolean = false) {
     require(sparkTryCast || gpuCastSources.isEmpty,
       "converting mismatched rows on the GPU needs their stored types, which need sparkTryCast")
     require(sparkDecimalPrecision == 0 || dtype.isDecimalType,
       s"a Spark decimal precision needs a decimal target, got $dtype")
+    require(!java17FloatText || (sparkTryCast && dtype == DType.STRING),
+      s"the Java 17 text of doubles and floats needs a STRING target with sparkTryCast, got " +
+        s"$dtype with sparkTryCast $sparkTryCast")
   }
 
   /**
@@ -554,7 +602,8 @@ private[rapids] object GpuVariantExtraction {
    * from one native call. When any target has `sparkTryCast`, the call converts those targets
    * and returns the stored types of every path's mismatched rows; the overload with these
    * options is only called then, so an older cuDF without it serves the other targets. Likewise
-   * the overload with Spark decimal precisions is only called when a target has one.
+   * the overload with Spark decimal precisions is only called when a target has one, and the
+   * overload with options when a target asks for the Java 17 text of doubles and floats.
    */
   private def extractTyped(
       cudfVariant: ColumnView,
@@ -563,7 +612,9 @@ private[rapids] object GpuVariantExtraction {
     val paths = targets.map(_.path).toArray
     val dtypes = targets.map(_.dtype).toArray
     val anyWidthIntegers = targets.map(_.anyWidthInteger).toArray
-    if (targets.exists(_.sparkDecimalPrecision > 0)) {
+    if (targets.exists(_.java17FloatText)) {
+      extractTypedJava17FloatText(cudfVariant, targets, unknownTypeMask)
+    } else if (targets.exists(_.sparkDecimalPrecision > 0)) {
       VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
         targets.map(_.sparkTryCast).toArray, targets.map(_.sparkDecimalPrecision).toArray,
         unknownTypeMask, false, targets.exists(_.sparkTryCast))
@@ -574,6 +625,32 @@ private[rapids] object GpuVariantExtraction {
       VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
         unknownTypeMask, false)
     }
+  }
+
+  // Kept apart so that only a cuDF with the options overload (see hasTypedFloatToStringApis)
+  // resolves its classes. A target with java17FloatText has sparkTryCast, so the call returns
+  // the stored types, as the TRY cast overloads do.
+  private def extractTypedJava17FloatText(
+      cudfVariant: ColumnView,
+      targets: Seq[TypedTarget],
+      unknownTypeMask: Long): Array[VariantOperationResult] = {
+    val precisions =
+      if (targets.exists(_.sparkDecimalPrecision > 0)) {
+        targets.map(_.sparkDecimalPrecision).toArray
+      } else {
+        null
+      }
+    val options = VariantUtils.TypedExtractOptions.builder()
+      .withAnyWidthInteger(targets.map(_.anyWidthInteger).toArray)
+      .withSparkTryCast(targets.map(_.sparkTryCast).toArray)
+      .withSparkDecimalPrecisions(precisions)
+      .withUnknownTypeMask(unknownTypeMask)
+      .withStatus(false)
+      .withSourceTypes(true)
+      .withSparkFloatToString(VariantUtils.SparkFloatToString.JAVA17)
+      .build()
+    VariantUtils.extractTypedVariantFields(cudfVariant, targets.map(_.path).toArray,
+      targets.map(_.dtype).toArray, options)
   }
 
   /**

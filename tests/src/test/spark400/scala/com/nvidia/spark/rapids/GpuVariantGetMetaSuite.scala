@@ -54,7 +54,7 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
           "isVariantMultiFieldCudfAvailable", "isVariantIntegerDecodeCudfAvailable",
           "isVariantTypedExtractionCudfAvailable", "isVariantTryCastCudfAvailable",
-          "isVariantTypedDecimalCudfAvailable").foreach {
+          "isVariantTypedDecimalCudfAvailable", "isVariantFloatToStringCudfAvailable").foreach {
           probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
@@ -363,6 +363,63 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!fixtureApis(classOf[TypedUtils], check = GpuVariantExtraction.hasTypedDecimalApis))
   }
 
+  test("the Java 17 float text probe needs Spark decimals and the options overload") {
+    // The cuDF on the test classpath provides them.
+    assert(GpuVariantExtraction.hasTypedFloatToStringApis(loadClass))
+    assert(!GpuVariantExtraction.hasTypedFloatToStringApis(_ => throw new ClassNotFoundException))
+    assert(!GpuVariantExtraction.hasTypedFloatToStringApis(_ => throw new NoClassDefFoundError))
+    // An older cuDF: no options overload or builder, or no SparkFloatToString.
+    Seq("ai.rapids.cudf.VariantUtils$SparkFloatToString",
+        "ai.rapids.cudf.VariantUtils$TypedExtractOptions",
+        "ai.rapids.cudf.VariantUtils$TypedExtractOptions$Builder",
+        "ai.rapids.cudf.VariantLogicalType").foreach { missing =>
+      withClue(missing) {
+        assert(!GpuVariantExtraction.hasTypedFloatToStringApis { name =>
+          if (name == missing) throw new ClassNotFoundException(name) else loadClass(name)
+        })
+        // The other probes do not need these classes, except the TRY cast's stored types.
+        if (missing != "ai.rapids.cudf.VariantLogicalType") {
+          assert(GpuVariantExtraction.hasTypedDecimalApis { name =>
+            if (name == missing) throw new ClassNotFoundException(name) else loadClass(name)
+          })
+        }
+      }
+    }
+    assert(!fixtureApis(classOf[TypedUtils],
+      check = GpuVariantExtraction.hasTypedFloatToStringApis))
+  }
+
+  test("the plan does not depend on the JVM that prints doubles and floats") {
+    val conf = new RapidsConf(Map(
+      RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+      RapidsConf.INCOMPATIBLE_OPS.key -> "true"))
+    def plan(): GpuVariantGet = {
+      val meta = GpuOverrides.wrapExpr(VariantGet(
+        BoundReference(0, VariantType, nullable = true), Literal("$.a"), StringType,
+        failOnError = false, timeZoneId = Some("UTC")), conf, None)
+      meta.tagForGpu()
+      assert(meta.canThisBeReplaced)
+      meta.convertToGpu().asInstanceOf[GpuVariantGet]
+    }
+    val previous = GpuVariantGet.java17FloatTextJvmOverride
+    val (onJava17, elsewhere) = try {
+      GpuVariantGet.java17FloatTextJvmOverride = Some(true)
+      val on = plan()
+      assert(GpuVariantGet.typedTargetIfAvailable(on.path, StringType, on.coercion)
+        .exists(_.java17FloatText))
+      GpuVariantGet.java17FloatTextJvmOverride = Some(false)
+      val off = plan()
+      // The same expression; only its evaluation, where it runs, asks the JVM.
+      assert(!GpuVariantGet.typedTargetIfAvailable(off.path, StringType, off.coercion)
+        .exists(_.java17FloatText))
+      (on, off)
+    } finally {
+      GpuVariantGet.java17FloatTextJvmOverride = previous
+    }
+    assert(onJava17.coercion == VariantCoercion.On)
+    assert(onJava17.copy(cpuFallback = null) == elsewhere.copy(cpuFallback = null))
+  }
+
   test("try_variant_get converts other stored types on the GPU") {
     val conf = new RapidsConf(Map(
       RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
@@ -384,6 +441,8 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
           case dt: DecimalType => assert(typed.get.sparkDecimalPrecision == dt.precision)
           case _ => assert(typed.get.sparkDecimalPrecision == 0)
         }
+        // On this Java 17 JVM, STRING targets also print doubles and floats as Spark does.
+        assert(typed.get.java17FloatText == (target == StringType))
       }
     }
   }

@@ -46,17 +46,21 @@ object VariantCoercion {
  * `Cast.canAnsiCast` allows the pair, else returns null. A UUID only casts to STRING, and an
  * object or array to STRING is its JSON. cuDF's fused extraction with `sparkTryCast` converts the
  * numeric and boolean pairs, and booleans, integers, decimals and UUIDs to STRING, itself; for a
- * decimal target (with its Spark precision) that is decimals, integers and booleans. It leaves
- * the other rows TYPE_MISMATCH with their stored type. This object decides from the stored
- * types which of those the GPU can still finish: some always give null, and strings the plugin
- * converts with its own cast. Any other mismatched row, and every MALFORMED_VARIANT or
- * UNKNOWN_TYPE row, needs the CPU.
+ * decimal target (with its Spark precision) that is decimals, integers and booleans. Where
+ * Spark prints with Java 17's `Double.toString` and `Float.toString`, which it does on Java 17
+ * and 18 (`GpuVariantGet.isVariantJava17FloatTextAvailable`), cuDF also prints doubles and
+ * floats read as STRING with that text. It leaves the other rows TYPE_MISMATCH with their stored
+ * type. This object decides from the stored types which of those the GPU can still finish: some
+ * always give null, and strings the plugin converts with its own cast. Any other mismatched row,
+ * and every MALFORMED_VARIANT or UNKNOWN_TYPE row, needs the CPU.
  *
  * These GPU casts are not Spark's, so those pairs stay on the CPU:
- * - DOUBLE and FLOAT to STRING: the GPU prints the shortest digits that read back as the value,
- *   while Java 17's `Double.toString` and `Float.toString`, which Spark uses, print more digits
- *   for some values (1.23456789012345664E17, 1.23456792E8), and the GPU prints 5.0E-324 for
- *   Java's 4.9E-324.
+ * - DOUBLE and FLOAT to STRING when cuDF does not print them: the GPU cast prints the shortest
+ *   digits that read back as the value, while Java 17's `Double.toString` and `Float.toString`
+ *   print more digits for some values (1.23456789012345664E17, 1.23456792E8), and the GPU cast
+ *   prints 5.0E-324 for Java's 4.9E-324. Java 19 and later print the shortest digits
+ *   (JDK-4511638), which cuDF's Java 17 text does not match, so on those JVMs these rows stay
+ *   on the CPU.
  * - STRING to DOUBLE and FLOAT: the GPU parse is not always correctly rounded
  *   (1.7976931348623157E307 comes out one unit in the last place off, and
  *   1.7976931348623158E308 infinite where Java rounds to `Double.MaxValue`), a FLOAT is the

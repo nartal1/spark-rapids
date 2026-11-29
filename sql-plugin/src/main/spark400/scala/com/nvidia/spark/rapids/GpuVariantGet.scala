@@ -278,13 +278,112 @@ object GpuVariantGet extends Logging {
       }
     }
 
+  @volatile private var variantFloatToStringCudfAvailable = false
+
+  // Lets tests force the Java 17 float text probe's answer; None asks cuDF.
+  @volatile private[rapids] var floatToStringCudfAvailableOverride: Option[Boolean] = None
+
+  /**
+   * Whether the fused extraction can also convert a value stored as DOUBLE or FLOAT to STRING
+   * with the text of Java 17's `Double.toString` or `Float.toString`
+   * (`VariantUtils.SparkFloatToString.JAVA17`). Without it, a batch with such a value read as
+   * STRING is evaluated on the CPU.
+   */
+  def isVariantFloatToStringCudfAvailable: Boolean =
+    floatToStringCudfAvailableOverride.getOrElse {
+      variantFloatToStringCudfAvailable || {
+        val available = GpuVariantExtraction.hasTypedFloatToStringApis(loadCudfClass)
+        variantFloatToStringCudfAvailable = available
+        available
+      }
+    }
+
+  // Lets tests force the answer of isJava17FloatTextJvm; None asks this JVM.
+  @volatile private[rapids] var java17FloatTextJvmOverride: Option[Boolean] = None
+
+  /**
+   * Whether Spark's cast of a DOUBLE or FLOAT to STRING in this JVM prints the text of Java 17's
+   * `Double.toString` and `Float.toString`, which cuDF reproduces. Spark's answer depends on the
+   * JVM that evaluates the expression, so this is decided where the expression runs, on each
+   * executor the first time it extracts a STRING target, and never on the driver at planning.
+   * See `printsJava17FloatText`.
+   */
+  def isJava17FloatTextJvm: Boolean = java17FloatTextJvmOverride.getOrElse(Java17FloatTextJvm)
+
+  /**
+   * Both a cuDF that prints Java 17's text and a JVM whose Spark prints it: the condition for
+   * converting DOUBLE and FLOAT values to STRING on the GPU.
+   */
+  def isVariantJava17FloatTextAvailable: Boolean =
+    isVariantFloatToStringCudfAvailable && isJava17FloatTextJvm
+
+  /**
+   * Doubles and floats, as Variant leaves, with the text of Java 17's `Double.toString` and
+   * `Float.toString`. Java 19 and later print the shortest digits that read back as the value
+   * (JDK-4511638), which differ for all but the format boundaries here: 1.23456789012345664E17
+   * is 1.2345678901234566E17 there, 9.999999999999999E22 is 1.0E23, 1.23456792E8 is
+   * 1.2345679E8 and 1.17549435E-38 is 1.1754944E-38.
+   */
+  private[rapids] val Java17FloatTexts: Seq[(Array[Byte], String)] = {
+    def double(bits: Long) = Array[Byte](28) ++ Array.tabulate(8)(i => (bits >> (8 * i)).toByte)
+    def float(bits: Int) = Array[Byte](56) ++ Array.tabulate(4)(i => (bits >> (8 * i)).toByte)
+    Seq(
+      double(0x437b69b4ba630f34L) -> "1.23456789012345664E17",
+      double(0x44b52d02c7e14af6L) -> "9.999999999999999E22",
+      double(0x447c7e83209e90b2L) -> "8.409999999999999E21",
+      double(0x3f50624dd2f1a9fcL) -> "0.001",
+      double(0x3f50624dd2f1a9fbL) -> "9.999999999999998E-4",
+      double(0x416312d000000000L) -> "1.0E7",
+      double(0x1L) -> "4.9E-324",
+      float(0x4ceb79a3) -> "1.23456792E8",
+      float(0x00800000) -> "1.17549435E-38",
+      float(0x501502fc) -> "1.00000031E10")
+  }
+
+  // FloatingDecimal, whose digits Java 17 prints, is what Java 18 prints too.
+  private val Java17FloatTextVersions = Set("17", "18")
+
+  /**
+   * Whether `javaVersion` (`java.specification.version`) prints doubles and floats with Java 17's
+   * algorithm, and `sparkText`, Spark's `try_variant_get` to STRING of a Variant leaf, prints
+   * every value of `Java17FloatTexts` as Java 17 does. The version decides the algorithm for
+   * every value, which only Java 17 and 18 share with cuDF; the values check that Spark prints
+   * doubles and floats through it, in case a build prints them otherwise. Any failure of
+   * `sparkText` is logged and answers false, which keeps such values on the CPU.
+   */
+  private[rapids] def printsJava17FloatText(
+      javaVersion: String,
+      sparkText: Array[Byte] => Any): Boolean =
+    Java17FloatTextVersions(javaVersion) && {
+      try {
+        Java17FloatTexts.forall { case (leaf, text) =>
+          sparkText(leaf) == UTF8String.fromString(text)
+        }
+      } catch {
+        case e @ (_: Exception | _: LinkageError) =>
+          logWarning("Checking how Spark prints Variant doubles and floats failed; they are " +
+            "read as STRING on the CPU.", e)
+          false
+      }
+    }
+
+  private lazy val Java17FloatTextJvm: Boolean = {
+    val probe = VariantGet(BoundReference(0, VariantType, nullable = true), Literal("$"),
+      StringType, failOnError = false, timeZoneId = Some("UTC"))
+    val metadata = Array[Byte](1, 0, 0)
+    printsJava17FloatText(System.getProperty("java.specification.version"),
+      leaf => probe.eval(InternalRow(new VariantVal(leaf, metadata))))
+  }
+
   /**
    * How the fused extraction decodes `path` as `dt`, or None for a target that decodes from the
    * raw value: a decimal when cuDF lacks Spark's decimal decode (see
    * `isVariantTypedDecimalCudfAvailable`), whose checks then read the encoded precision and
    * scale. Integer targets accept every encoded width, as `decodeAnyWidthInteger` does. With
    * `coercion` enabled and a cuDF that has the TRY cast, values stored as another type are
-   * converted as Spark does, by cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`).
+   * converted as Spark does, by cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`);
+   * a STRING target also converts doubles and floats when `isVariantJava17FloatTextAvailable`.
+   * This runs where the expression is evaluated, so that answer is the executor's.
    */
   private[rapids] def typedTarget(
       path: String,
@@ -292,17 +391,19 @@ object GpuVariantGet extends Logging {
       coercion: VariantCoercion = VariantCoercion.Off)
       : Option[GpuVariantExtraction.TypedTarget] = {
     val tryCast = coercion.enabled && isVariantTryCastCudfAvailable
-    def target(dtype: DType, anyWidthInteger: Boolean = false, decimalPrecision: Int = 0) = {
+    def target(dtype: DType, anyWidthInteger: Boolean = false, decimalPrecision: Int = 0,
+        java17FloatText: Boolean = false) = {
       val gpuCastSources =
         if (tryCast) GpuVariantCoercion.gpuCastSources(dt) else Set.empty[Int]
       Some(GpuVariantExtraction.TypedTarget(path, dtype, anyWidthInteger, tryCast,
-        gpuCastSources, decimalPrecision))
+        gpuCastSources, decimalPrecision, java17FloatText))
     }
     dt match {
       case BooleanType => target(DType.BOOL8)
       case FloatType => target(DType.FLOAT32)
       case DoubleType => target(DType.FLOAT64)
-      case StringType => target(DType.STRING)
+      case StringType =>
+        target(DType.STRING, java17FloatText = tryCast && isVariantJava17FloatTextAvailable)
       case ByteType | ShortType | IntegerType | LongType =>
         target(integerDType(dt), anyWidthInteger = true)
       case dec: DecimalType if GpuVariantDecimal.isSupportedTargetType(dec) &&

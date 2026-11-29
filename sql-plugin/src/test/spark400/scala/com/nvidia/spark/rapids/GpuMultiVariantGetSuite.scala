@@ -1274,41 +1274,66 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     }
   }
 
+  /**
+   * The CPU calls and the values (null for the fields of a CPU call) of a combined evaluation of
+   * `fs` over `input` with `maxPaths` paths per call.
+   */
+  private def coercedCalls(
+      input: Seq[Option[Array[Byte]]],
+      fs: Seq[Field],
+      maxPaths: Int,
+      coercion: VariantCoercion = VariantCoercion.On): (Seq[Seq[Int]], Seq[Seq[Any]]) = {
+    val calls = mutable.ArrayBuffer[Seq[Int]]()
+    val values = withResource(variantColumn(input)) { variant =>
+      withResource(GpuVariantMultiExtraction.evaluate(variant,
+          fs.map(f => (f.path, f.dataType)), maxPaths, DefaultExtraBytes,
+          coercion = coercion) { slots =>
+        calls += slots
+        val children = slots.map { i =>
+          withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
+            ColumnVector.fromScalar(s, input.length)
+          }
+        }
+        withResource(children)(c => ColumnVector.makeStruct(input.length, c: _*))
+      }) { result =>
+        fs.indices.map { i =>
+          withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
+        }
+      }
+    }
+    (calls.toSeq, values)
+  }
+
+  private def withJava17FloatTextJvm[T](answer: Option[Boolean])(f: => T): T = {
+    val previous = GpuVariantGet.java17FloatTextJvmOverride
+    GpuVariantGet.java17FloatTextJvmOverride = answer
+    try f finally GpuVariantGet.java17FloatTextJvmOverride = previous
+  }
+
   test("with coercion, fields of other stored types stay on the GPU unless they need Java") {
     val coerce = VariantCoercion.On
-    // $.h holds an int and the strings "oops" and "12"; $.b ints read as STRING; $.y booleans
-    // read as INT; $.s strings read as BIGINT; $.n decimals read as DOUBLE; $.a objects read as
-    // INT. $.x doubles read as STRING need Java's text, $.a objects read as STRING their JSON
-    // and $.h strings read as DOUBLE Java's parse, which only the CPU gives.
+    // $.h holds an int and the strings "oops" and "12"; $.b ints read as STRING; $.x doubles
+    // read as STRING, which cuDF prints as Java 17 does on this JVM; $.y booleans read as INT;
+    // $.s strings read as BIGINT; $.n decimals read as DOUBLE; $.a objects read as INT. $.a
+    // objects read as STRING need their JSON and $.h strings read as DOUBLE Java's parse, which
+    // only the CPU gives.
     val fs = Seq(Field("$.h", IntegerType), Field("$.b", StringType), Field("$.x", StringType),
       Field("$.y", IntegerType), Field("$.a", StringType), Field("$.s", LongType),
       Field("$.n", DoubleType), Field("$.a", IntegerType), Field("$.h", DoubleType))
     Seq(1, 16).foreach { maxPaths =>
       withClue(s"maxPathsPerCall=$maxPaths") {
-        val calls = mutable.ArrayBuffer[Seq[Int]]()
-        val values = withResource(variantColumn(rows)) { variant =>
-          withResource(GpuVariantMultiExtraction.evaluate(variant,
-              fs.map(f => (f.path, f.dataType)), maxPaths, DefaultExtraBytes,
-              coercion = coerce) { slots =>
-            calls += slots
-            val children = slots.map { i =>
-              withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
-                ColumnVector.fromScalar(s, rows.length)
-              }
-            }
-            withResource(children)(c => ColumnVector.makeStruct(rows.length, c: _*))
-          }) { result =>
-            fs.indices.map { i =>
-              withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
-            }
-          }
-        }
-        // Only those three go to the CPU, without the fields beside them.
-        assert(calls.toSeq == Seq(Seq(2, 4, 8)))
-        fs.indices.filterNot(Seq(2, 4, 8).contains).foreach { i =>
+        val (calls, values) = coercedCalls(rows, fs, maxPaths)
+        // Only those two go to the CPU, without the fields beside them.
+        assert(calls == Seq(Seq(4, 8)))
+        fs.indices.filterNot(Seq(4, 8).contains).foreach { i =>
           withClue(fs(i))(assert(values(i) == sparkValues(rows, fs(i))))
         }
         assert(values.head == Seq(3, null, null, null, null, 12))
+        assert(values(2) == Seq("1.5", "-0.25", null, null, null, null))
+        // On a JVM whose Spark does not print Java 17's text, the doubles need the CPU too.
+        withJava17FloatTextJvm(Some(false)) {
+          assert(coercedCalls(rows, fs, maxPaths)._1 == Seq(Seq(2, 4, 8)))
+        }
       }
     }
     // The expressions give Spark's results, combined and single, including the CPU field.
@@ -1439,5 +1464,82 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
         }
       }
     }
+  }
+
+  private def flt(f: Float): Array[Byte] =
+    Array[Byte](56) ++ ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(f).array
+
+  test("doubles and floats read as STRING stay on the GPU on Java 17, combined or not") {
+    val coerce = VariantCoercion.On
+    // $.x and $.a.c drift between doubles, floats, integers, decimals, strings, booleans,
+    // Variant nulls and missing rows; $.p holds floats whose Java 17 digits are not the
+    // shortest; $.d[0] doubles in an array. Each is read as STRING beside other targets of the
+    // same paths and others, so the calls mix STRING targets with and without doubles.
+    val input: Seq[Option[Array[Byte]]] = Seq(
+      Some(obj("x" -> dbl(1.2345678901234566e17), "a" -> obj("c" -> flt(0.1f)),
+        "p" -> flt(123456792f), "d" -> arr(dbl(1e7)), "b" -> int8(3), "s" -> str("s"))),
+      Some(obj("x" -> int8(7), "a" -> obj("c" -> dbl(-0.0)), "p" -> flt(1.17549435e-38f),
+        "d" -> arr(dbl(9.999999999999998e-4)), "b" -> dbl(0.001))),
+      Some(obj("x" -> dec4(12345, 2), "a" -> obj("c" -> str("t")), "p" -> flt(Float.NaN),
+        "d" -> arr(dbl(Double.MinPositiveValue)), "b" -> variantTrue)),
+      None,
+      Some(obj("x" -> variantNull, "a" -> obj(), "p" -> flt(Float.NegativeInfinity),
+        "d" -> arr(dbl(Double.MaxValue)))),
+      Some(obj("x" -> dbl(Double.NaN), "a" -> obj("c" -> flt(1e10f)), "p" -> flt(-0.0f),
+        "d" -> arr(dbl(Double.PositiveInfinity)), "b" -> str("1.5"))),
+      Some(obj()),
+      Some(obj("x" -> dbl(9999999.999999998), "a" -> obj("c" -> dbl(1e-3)), "p" -> flt(1e7f),
+        "d" -> arr(dbl(2.0e-3)), "h" -> dbl(8.409999999999999e21))))
+    val fs = Seq(Field("$.x", StringType), Field("$.a.c", StringType), Field("$.p", StringType),
+      Field("$.d[0]", StringType), Field("$.b", StringType), Field("$.x", LongType),
+      Field("$.b", LongType), Field("$.s", StringType), Field("$.h", StringType),
+      Field("$.missing", StringType), Field("$.d[0]", IntegerType))
+    val expected = fs.map(sparkValues(input, _))
+    assert(expected.head.take(2) == Seq("1.23456789012345664E17", "7"))
+    assert(expected(2).take(2) == Seq("1.23456792E8", "1.17549435E-38"))
+    assert(expected(3)(1) == "9.999999999999998E-4" && expected(3).last == "0.002")
+    Seq(1, 3, 16).foreach { maxPaths =>
+      withClue(s"maxPathsPerCall=$maxPaths") {
+        val (calls, values) = coercedCalls(input, fs, maxPaths)
+        assert(calls.isEmpty)
+        fs.indices.foreach(i => withClue(fs(i))(assert(values(i) == expected(i))))
+        // Elsewhere every STRING field holding a double or a float goes to the CPU, in one
+        // call, and the others stay on the GPU.
+        withJava17FloatTextJvm(Some(false)) {
+          val (offCalls, offValues) = coercedCalls(input, fs, maxPaths)
+          assert(offCalls == Seq(Seq(0, 1, 2, 3, 4, 8)))
+          Seq(5, 6, 7, 9, 10).foreach(i => withClue(fs(i))(assert(offValues(i) == expected(i))))
+        }
+      }
+    }
+    // Without coercion they need the CPU, as before.
+    assert(coercedCalls(input, fs, 16, VariantCoercion.Off)._1.head.contains(0))
+    // The expressions give Spark's results, combined and single, also when a CPU bridge exists.
+    withBatch(input) { batch =>
+      val expression = GpuMultiVariantGet(inputRef, fs.map(_.spec))(16, DefaultExtraBytes, coerce)
+      withResource(expression.columnarEval(batch)) { result =>
+        fs.zipWithIndex.foreach { case (field, i) =>
+          withClue(field) {
+            val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
+              hostValues(child, field.dataType)
+            }
+            val single = withResource(GpuVariantGet(inputRef, field.path, field.dataType,
+                field.cpu, coerce).columnarEval(batch)) { col =>
+              hostValues(col.getBase, field.dataType)
+            }
+            assert(combined == expected(i))
+            assert(single == combined)
+          }
+        }
+      }
+      assert(expression.cachedBridgeCount == 0)
+    }
+    // A STRING target asks for the text only with the TRY cast, and a call asks for it when one
+    // of its targets does.
+    val targets = fs.flatMap(f => GpuVariantGet.typedTargetIfAvailable(f.path, f.dataType, coerce))
+    assert(targets.filter(_.java17FloatText).map(_.path) ==
+      fs.filter(_.dataType == StringType).map(_.path))
+    assert(fs.flatMap(f => GpuVariantGet.typedTargetIfAvailable(f.path, f.dataType))
+      .forall(!_.java17FloatText))
   }
 }
