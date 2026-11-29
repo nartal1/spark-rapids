@@ -1252,4 +1252,81 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
       }
     }
   }
+
+  test("with coercion, fields of other stored types stay on the GPU unless they need Java") {
+    val coerce = VariantCoercion.On
+    // $.h holds an int and the strings "oops" and "12"; $.b ints read as STRING; $.y booleans
+    // read as INT; $.s strings read as BIGINT; $.n decimals read as DOUBLE; $.a objects read as
+    // INT. $.x doubles read as STRING need Java's text, $.a objects read as STRING their JSON
+    // and $.h strings read as DOUBLE Java's parse, which only the CPU gives.
+    val fs = Seq(Field("$.h", IntegerType), Field("$.b", StringType), Field("$.x", StringType),
+      Field("$.y", IntegerType), Field("$.a", StringType), Field("$.s", LongType),
+      Field("$.n", DoubleType), Field("$.a", IntegerType), Field("$.h", DoubleType))
+    Seq(1, 16).foreach { maxPaths =>
+      withClue(s"maxPathsPerCall=$maxPaths") {
+        val calls = mutable.ArrayBuffer[Seq[Int]]()
+        val values = withResource(variantColumn(rows)) { variant =>
+          withResource(GpuVariantMultiExtraction.evaluate(variant,
+              fs.map(f => (f.path, f.dataType)), maxPaths, DefaultExtraBytes,
+              coercion = coerce) { slots =>
+            calls += slots
+            val children = slots.map { i =>
+              withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
+                ColumnVector.fromScalar(s, rows.length)
+              }
+            }
+            withResource(children)(c => ColumnVector.makeStruct(rows.length, c: _*))
+          }) { result =>
+            fs.indices.map { i =>
+              withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
+            }
+          }
+        }
+        // Only those three go to the CPU, without the fields beside them.
+        assert(calls.toSeq == Seq(Seq(2, 4, 8)))
+        fs.indices.filterNot(Seq(2, 4, 8).contains).foreach { i =>
+          withClue(fs(i))(assert(values(i) == sparkValues(rows, fs(i))))
+        }
+        assert(values.head == Seq(3, null, null, null, null, 12))
+      }
+    }
+    // The expressions give Spark's results, combined and single, including the CPU field.
+    withBatch(rows) { batch =>
+      val expression = GpuMultiVariantGet(inputRef, fs.map(_.spec))(16, DefaultExtraBytes, coerce)
+      withResource(expression.columnarEval(batch)) { result =>
+        fs.zipWithIndex.foreach { case (field, i) =>
+          withClue(field) {
+            val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
+              hostValues(child, field.dataType)
+            }
+            val single = withResource(GpuVariantGet(inputRef, field.path, field.dataType,
+                field.cpu, coerce).columnarEval(batch)) { col =>
+              hostValues(col.getBase, field.dataType)
+            }
+            assert(combined == sparkValues(rows, field))
+            assert(single == combined)
+          }
+        }
+      }
+    }
+  }
+
+  test("extractions that convert other stored types differently are not combined") {
+    val coerce = VariantCoercion.On
+    val field = Field("$.h", IntegerType)
+    def get(c: VariantCoercion) = GpuVariantGet(inputRef, field.path, field.dataType, field.cpu, c)
+    assert(new VariantGetCombiner(get(coerce)) == new VariantGetCombiner(get(coerce)))
+    assert(new VariantGetCombiner(get(coerce)) != new VariantGetCombiner(get(VariantCoercion.Off)))
+    // The combined expression takes the coercion of its members.
+    val combiner = new VariantGetCombiner(get(coerce))
+    val replaced = combiner.getReplacementExpression(get(coerce)).get
+      .asInstanceOf[GpuMultiVariantGetField].child.asInstanceOf[GpuMultiVariantGet]
+    assert(replaced.coercion == coerce)
+  }
+
+  test("a TRY cast target plans one more byte per row for its stored types") {
+    import GpuVariantMultiExtraction.typedBytesPerRow
+    assert(typedBytesPerRow(DType.INT64, sparkTryCast = true) == 18)
+    assert(typedBytesPerRow(DType.STRING, sparkTryCast = true) == 14)
+  }
 }

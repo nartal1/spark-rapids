@@ -111,6 +111,33 @@ private[rapids] object GpuVariantExtraction {
     }
   }
 
+  /**
+   * The fused typed extraction plus Spark's TRY cast and the stored types of mismatched rows: a
+   * static `extractTypedVariantFields(ColumnView, String[], DType[], boolean[], boolean[], long,
+   * boolean, boolean)` returning one result per path, results that carry the stored types
+   * (`getSourceTypes()`, `getSourceTypeCounts()`), and `VariantLogicalType`, which numbers them.
+   */
+  def hasTypedTryCastApis(loadClass: String => Class[_]): Boolean = {
+    hasTypedExtractionApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val result = loadClass("ai.rapids.cudf.VariantOperationResult")
+        val logicalType = loadClass("ai.rapids.cudf.VariantLogicalType")
+        val flags = classOf[Array[Boolean]]
+        val extract = utils.getMethod("extractTypedVariantFields", classOf[ColumnView],
+          classOf[Array[String]], classOf[Array[DType]], flags, flags, java.lang.Long.TYPE,
+          java.lang.Boolean.TYPE, java.lang.Boolean.TYPE)
+        extract.getReturnType == java.lang.reflect.Array.newInstance(result, 0).getClass &&
+          Modifier.isStatic(extract.getModifiers) &&
+          result.getMethod("getSourceTypes").getReturnType == classOf[ColumnVector] &&
+          result.getMethod("getSourceTypeCounts").getReturnType == classOf[Array[Long]] &&
+          logicalType.getMethod("getNativeId").getReturnType == java.lang.Integer.TYPE
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: LinkageError => false
+      }
+    }
+  }
+
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
       val utils = loadClass("ai.rapids.cudf.VariantUtils")
@@ -284,8 +311,21 @@ private[rapids] object GpuVariantExtraction {
    * One path of a fused extraction and the cuDF type it is decoded to. `anyWidthInteger` decodes
    * every encoded integer width into a signed integer target, as `castVariantIntegerWithStatus`
    * does, with OVERFLOW for a value that does not fit.
+   *
+   * `sparkTryCast` has cuDF convert a value stored as another type as Spark's TRY cast does where
+   * it can (see `GpuVariantCoercion`), and return the stored type of every row it leaves
+   * TYPE_MISMATCH. `gpuCastSources` are the stored types, as `VariantLogicalType` IDs, whose
+   * mismatched rows the plugin then converts with its own GPU cast; they need `sparkTryCast`.
    */
-  case class TypedTarget(path: String, dtype: DType, anyWidthInteger: Boolean)
+  case class TypedTarget(
+      path: String,
+      dtype: DType,
+      anyWidthInteger: Boolean,
+      sparkTryCast: Boolean = false,
+      gpuCastSources: Set[Int] = Set.empty) {
+    require(sparkTryCast || gpuCastSources.isEmpty,
+      "converting mismatched rows on the GPU needs their stored types, which need sparkTryCast")
+  }
 
   /**
    * The typed result of one path of a fused extraction, with the input it was computed from and
@@ -297,7 +337,8 @@ private[rapids] object GpuVariantExtraction {
       result: VariantOperationResult,
       cudfVariant: ColumnView,
       val target: TypedTarget,
-      private[rapids] val checks: BatchChecks) {
+      private[rapids] val checks: BatchChecks,
+      unknownTypeMask: Long) {
     def path: String = target.path
     def getValue: ColumnVector = result.getValue
     def rowCount: Long = cudfVariant.getRowCount
@@ -305,6 +346,32 @@ private[rapids] object GpuVariantExtraction {
 
     /** The number of rows with each final status, indexed by the status's native ID. */
     def statusCounts: Array[Long] = result.getStatusCounts
+
+    /**
+     * For a `sparkTryCast` target, the number of TYPE_MISMATCH rows of each stored type, indexed
+     * by `VariantLogicalType` ID; they came back with the status counts. None for other targets.
+     */
+    def sourceTypeCounts: Option[Array[Long]] =
+      if (target.sparkTryCast) Option(result.getSourceTypeCounts) else None
+
+    /**
+     * For a `sparkTryCast` target, each row's stored type when its status is TYPE_MISMATCH, and
+     * `VariantOperationResult.NO_SOURCE_TYPE` otherwise: a non-nullable UINT8 column, borrowed.
+     */
+    def getSourceTypes: ColumnVector = {
+      require(target.sparkTryCast, s"$path was extracted without its stored types")
+      result.getSourceTypes
+    }
+
+    /**
+     * The value at this path decoded as exactly `dtype` with one more fused call, without any
+     * conversion: rows stored as another type are null. The caller owns the column.
+     */
+    def decodeStored(dtype: DType): ColumnVector = {
+      val results = extractTyped(cudfVariant, Seq(TypedTarget(path, dtype, false)),
+        unknownTypeMask)
+      withResource(results)(_.head.getValue.incRefCount())
+    }
 
     /** See `Extraction.failsVariantConstructor`. */
     def failsVariantConstructor(sizeLimit: Long = SparkVariantSizeLimit): Boolean =
@@ -340,7 +407,7 @@ private[rapids] object GpuVariantExtraction {
       require(calls.forall(_.nonEmpty), "every extraction call needs at least one path")
       calls.foreach { chunk =>
         consumeEach(extractTyped(cudfVariant, chunk, unknownTypeMask)) { (result, i) =>
-          f(new TypedExtraction(result, cudfVariant, chunk(i), checks))
+          f(new TypedExtraction(result, cudfVariant, chunk(i), checks, unknownTypeMask))
         }
       }
     }
@@ -436,7 +503,8 @@ private[rapids] object GpuVariantExtraction {
       unknownTypeMask: Long)(f: TypedExtraction => T): T = {
     withCudfVariantView(variantStruct) { cudfVariant =>
       withResource(extractTyped(cudfVariant, Seq(target), unknownTypeMask).head) { result =>
-        f(new TypedExtraction(result, cudfVariant, target, new BatchChecks(cudfVariant)))
+        f(new TypedExtraction(result, cudfVariant, target, new BatchChecks(cudfVariant),
+          unknownTypeMask))
       }
     }
   }
@@ -452,15 +520,24 @@ private[rapids] object GpuVariantExtraction {
 
   /**
    * One owning typed result per target, with its status counts and without a status column,
-   * from one native call.
+   * from one native call. When any target has `sparkTryCast`, the call converts those targets
+   * and returns the stored types of every path's mismatched rows; the overload with these
+   * options is only called then, so an older cuDF without it serves the other targets.
    */
   private def extractTyped(
       cudfVariant: ColumnView,
       targets: Seq[TypedTarget],
       unknownTypeMask: Long): Array[VariantOperationResult] = NvtxRegistry.VARIANT_EXTRACT {
-    VariantUtils.extractTypedVariantFields(cudfVariant, targets.map(_.path).toArray,
-      targets.map(_.dtype).toArray, targets.map(_.anyWidthInteger).toArray, unknownTypeMask,
-      false)
+    val paths = targets.map(_.path).toArray
+    val dtypes = targets.map(_.dtype).toArray
+    val anyWidthIntegers = targets.map(_.anyWidthInteger).toArray
+    if (targets.exists(_.sparkTryCast)) {
+      VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
+        targets.map(_.sparkTryCast).toArray, unknownTypeMask, false, true)
+    } else {
+      VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
+        unknownTypeMask, false)
+    }
   }
 
   /**

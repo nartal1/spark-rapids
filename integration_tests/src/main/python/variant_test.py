@@ -1814,3 +1814,264 @@ def test_variant_try_get_object_lookup_matches_spark(metadata, value, path, targ
         assert_spark_exception(
             lambda: with_gpu_session(lambda spark: do_it(spark, require_gpu=True), conf=conf),
             error)
+
+
+# try_variant_get of a value stored as another type than the target. Spark casts the stored
+# value with a TRY cast; the GPU converts every pair below without the CPU bridge: cuDF converts
+# the numeric, boolean and decimal pairs and booleans, integers, decimals and UUIDs to STRING,
+# the plugin's GPU cast converts strings to booleans and integers, and objects, arrays and UUIDs
+# read as anything but STRING are null. Doubles and floats read as STRING need Java 17's text,
+# and strings read as DOUBLE or FLOAT Java's correctly rounded parse, which the GPU casts do not
+# give, so those stay on the CPU.
+def _sql_string(s):
+    # A SQL expression for a Python string, with control characters through char().
+    parts = []
+    for c in s:
+        if ord(c) < 32 or c in "'\\":
+            parts.append(f'char({ord(c)})')
+        elif parts and parts[-1].startswith("'"):
+            parts[-1] = parts[-1][:-1] + c + "'"
+        else:
+            parts.append(f"'{c}'")
+    if not parts:
+        return "''"
+    return parts[0] if len(parts) == 1 else 'concat(' + ', '.join(parts) + ')'
+
+
+_coercion_doubles = ['1.5', '-2.5', '0.0', '-0.0', '1.0E10', '1.0E-5', '3.0E9', '1.0E300', 'NaN',
+                     'Infinity', '-Infinity', '0.1', '9.223372036854776E18',
+                     '1.2345678901234568E17', '4.9E-324', '2.2250738585072014E-308',
+                     '1.7976931348623157E308', '0.30000000000000004', '1.0E7', '9999999.0',
+                     '1.0E-3', '1.0E-4', '1.0E21', '127.9', '-128.9', '32767.5', '2147483647.5',
+                     '-9.3E18']
+_coercion_floats = ['0.1', '1.0E10', '-0.0', '1.0E-5', 'NaN', '-Infinity', '1.23456792E8',
+                    '1.0E7', '3.4028235E38', '1.4E-45', '1.6777216E7', '0.001', '1.0E-4', '100.0',
+                    '9999999.0', '-1.5', '3.0E9', '127.5']
+_coercion_decimals = [('1.50', 5, 2), ('-0.5', 3, 1), ('123456.789', 9, 3), ('0.0000001', 10, 7),
+                      ('127.9', 4, 1), ('2147483648.5', 11, 1), ('12345678901.25', 13, 2),
+                      ('-32768.99', 7, 2), ('0', 1, 0)]
+# Strings each target parses or rejects.
+_coercion_strings = ['42', ' 42 ', '\t7\n', '4.2', '1.', '.5', '1e3', '+5', '-0', '-12', '127',
+                     '128', '-129', '32767', '32768', '2147483647', '2147483648', '-2147483649',
+                     '9223372036854775807', '9223372036854775808', '-9223372036854775808', '',
+                     ' ', 'abc', '1_000', '1,5', '1.5f', '1.5D', '+.5e+2', '1e', 'e5', '--1',
+                     'true', 'TRUE', 'True', ' yes ', 'Y', 'T', 't', 'no', 'n', 'F', 'false',
+                     'fAlSe', '0', '1', '2', 'NaN', 'nan',
+                     'Infinity', '-Infinity', '+Infinity', 'inf', '-inf', 'INF', 'Inf',
+                     ' 1.5 ', '1.5e-3', '1e-400', '3.4028236e38',
+                     ' 1', 'été', '٣', '7 7', '0.1',
+                     '3.141592653589793238462643383279', '9007199254740993',
+                     '1.0000001788139343', '123456789012345678901234567890', '-1.5e-7',
+                     '1.7976931348623157e307', '0.000001', '1e22', '1e23']
+
+
+def _coercion_sources():
+    """(source label, SQL expression of the stored value) for every covered stored type."""
+    sources = [('tinyint', 'CAST(42 AS TINYINT)'), ('tinyint', 'CAST(-128 AS TINYINT)'),
+               ('smallint', 'CAST(300 AS SMALLINT)'), ('smallint', 'CAST(-32768 AS SMALLINT)'),
+               ('int', 'CAST(40000 AS INT)'), ('int', 'CAST(2147483647 AS INT)'),
+               ('int', 'CAST(-2147483648 AS INT)'), ('bigint', 'CAST(0 AS BIGINT)'),
+               ('bigint', 'CAST(3000000000 AS BIGINT)'),
+               ('bigint', 'CAST(9223372036854775807 AS BIGINT)'),
+               ('bigint', 'CAST(-9223372036854775808 AS BIGINT)'),
+               ('boolean', 'true'), ('boolean', 'false'),
+               ('object', "named_struct('a', 1)"), ('array', 'array(1, 2)')]
+    sources += [('double', f"CAST('{d}' AS DOUBLE)") for d in _coercion_doubles]
+    sources += [('float', f"CAST('{f}' AS FLOAT)") for f in _coercion_floats]
+    sources += [('decimal', f"CAST('{d}' AS DECIMAL({p},{s}))") for d, p, s in _coercion_decimals]
+    sources += [('string', _sql_string(s)) for s in _coercion_strings]
+    return sources
+
+
+def _write_coercion_variant_parquet(spark, path, sources, partitions=1):
+    selects = [f"SELECT {i} AS id, '{src}' AS src, to_variant_object(named_struct('x', {expr})) "
+               f"AS v" for i, (src, expr) in enumerate(sources)]
+    n = len(sources)
+    selects += [f"SELECT {n} AS id, 'variant_null' AS src, parse_json('{{\"x\":null}}') AS v",
+                f"SELECT {n + 1} AS id, 'missing' AS src, parse_json('{{\"y\":1}}') AS v",
+                f"SELECT {n + 2} AS id, 'sql_null' AS src, CAST(NULL AS VARIANT) AS v"]
+    spark.sql(' UNION ALL '.join(selects)).repartition(partitions) \
+        .write.mode('overwrite').parquet(path)
+
+
+_coercion_targets = ['boolean', 'tinyint', 'smallint', 'int', 'bigint', 'float', 'double',
+                     'string']
+
+
+def _assert_cpu_bridge_used(gpu_plan, expected):
+    # The bridge of a Variant extraction is created at run time, so it is not in the plan; its
+    # metrics show whether a batch used it.
+    _assert_no_cpu_bridge(gpu_plan)
+    _assert_decimal_bridge(gpu_plan, expected)
+
+
+def _coercion_conf(combined, extra=None):
+    conf = _combined_conf(combined)
+    conf['spark.rapids.sql.metrics.level'] = 'DEBUG'
+    conf.update(extra or {})
+    return conf
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('target', _coercion_targets + ['all'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_other_stored_types_on_gpu(spark_tmp_path, target, combined):
+    data_path = spark_tmp_path + '/VARIANT_COERCION_PARQUET'
+    _with_cpu_variant_session(
+        lambda spark: _write_coercion_variant_parquet(spark, data_path, _coercion_sources()))
+    targets = _coercion_targets if target == 'all' else [target]
+
+    def do_it(spark):
+        df = spark.read.parquet(data_path)
+        # An object or array read as STRING is its JSON, a double or float read as STRING Java's
+        # text and a string read as a float Java's parse, which need the CPU; see below.
+        excluded = set()
+        if 'string' in targets:
+            excluded |= {'object', 'array', 'double', 'float'}
+        if 'float' in targets or 'double' in targets:
+            excluded.add('string')
+        if excluded:
+            df = df.filter('src NOT IN (%s)' % ', '.join(f"'{e}'" for e in sorted(excluded)))
+        return df.selectExpr('id', 'src', *[
+            f"try_variant_get(v, '$.x', '{t}') AS x_{t}" for t in targets]).orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_coercion_conf(combined),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_drifted_types_on_gpu(spark_tmp_path, combined):
+    # Most rows hold the target's type and a few drifted: an int field with numeric and invalid
+    # strings, a double field with a few floats and decimals, a boolean field with strings, and
+    # a smallint field with objects and arrays. Every batch stays on the GPU.
+    data_path = spark_tmp_path + '/VARIANT_DRIFT_PARQUET'
+
+    def write(spark):
+        spark.sql("""
+          SELECT id, to_variant_object(named_struct(
+            'a', CASE WHEN id % 10 = 3 THEN CAST(CASE id % 4 WHEN 0 THEN ' 42 ' WHEN 1 THEN '4.2'
+                        WHEN 2 THEN 'x' ELSE CAST(id * 1000003 AS STRING) END AS VARIANT)
+                      WHEN id % 10 = 7 THEN CAST(CAST(id * 3000000000 AS STRING) AS VARIANT)
+                      WHEN id % 50 = 11 THEN parse_json('null')
+                      ELSE CAST(id * 37 AS VARIANT) END,
+            'b', CASE WHEN id % 20 = 1 THEN CAST(CAST(id / 3 AS FLOAT) AS VARIANT)
+                      WHEN id % 20 = 2 THEN CAST(CAST(id / 7 AS DECIMAL(12, 4)) AS VARIANT)
+                      ELSE CAST(id / 3D AS VARIANT) END,
+            'c', CASE WHEN id % 8 = 5 THEN CAST(IF(id % 16 = 5, 'yes', 'no') AS VARIANT)
+                      ELSE CAST(id % 3 = 0 AS VARIANT) END,
+            'o', CASE WHEN id % 9 = 4 THEN to_variant_object(named_struct('z', id))
+                      WHEN id % 9 = 5 THEN CAST(array(id) AS VARIANT)
+                      ELSE CAST(CAST(id AS SMALLINT) AS VARIANT) END))
+            AS v
+          FROM range(2000)
+          UNION ALL SELECT 2000, CAST(NULL AS VARIANT)
+          UNION ALL SELECT 2001, parse_json('{}')
+        """).repartition(3).write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id',
+            "try_variant_get(v, '$.a', 'bigint') AS a_bigint",
+            "try_variant_get(v, '$.a', 'int') AS a_int",
+            "try_variant_get(v, '$.a', 'string') AS a_string",
+            "try_variant_get(v, '$.b', 'double') AS b_double",
+            "try_variant_get(v, '$.b', 'float') AS b_float",
+            "try_variant_get(v, '$.c', 'boolean') AS c_boolean",
+            "try_variant_get(v, '$.c', 'string') AS c_string",
+            "try_variant_get(v, '$.o', 'int') AS o_int",
+            "try_variant_get(v, '$.o', 'boolean') AS o_boolean").orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_coercion_conf(combined),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
+
+
+# Pairs that keep the CPU bridge: (source label, SQL expression, target, extra conf).
+_coercion_bridge_params = [
+    pytest.param("named_struct('a', 1, 'b', 'x')", 'string', {}, id='object-string'),
+    pytest.param('array(1, 2)', 'string', {}, id='array-string'),
+    # Spark reads the payload of these before it decides on null, and raises for a truncated
+    # one, which cuDF does not check for a value of another type.
+    pytest.param("DATE'2024-01-02'", 'int', {}, id='date-int'),
+    pytest.param("CAST('ab' AS BINARY)", 'bigint', {}, id='binary-bigint'),
+    pytest.param("TIMESTAMP_NTZ'2024-01-02 03:04:05'", 'double', {}, id='timestamp_ntz-double'),
+    pytest.param("TIMESTAMP'2024-01-02 03:04:05'", 'bigint', {}, id='timestamp-bigint'),
+    pytest.param("TIMESTAMP'2024-01-02 03:04:05'", 'boolean', {}, id='timestamp-boolean'),
+    # No GPU cast of these to STRING; the GPU's text of a double or float is not Java 17's.
+    pytest.param("DATE'2024-01-02'", 'string', {}, id='date-string'),
+    pytest.param("CAST('1.2345678901234567E17' AS DOUBLE)", 'string', {}, id='double-string'),
+    pytest.param("CAST('1.23456792E8' AS FLOAT)", 'string', {}, id='float-string'),
+    # The GPU cast from a string to a float is not always Java's correctly rounded parse.
+    pytest.param("'1.7976931348623157E307'", 'double', {}, id='string-double'),
+    pytest.param("'1.00000017881393432617187499'", 'float', {}, id='string-float'),
+    pytest.param("'0x1p3'", 'double', {}, id='hex-string-double'),
+    pytest.param("TIMESTAMP'2024-01-02 03:04:05'", 'string', {}, id='timestamp-string'),
+    pytest.param("CAST('ab' AS BINARY)", 'string', {}, id='binary-string'),
+    # A decimal that cuDF cannot convert with correct rounding; the GPU cast from a decimal is
+    # not Java's BigDecimal.doubleValue.
+    pytest.param("CAST('12345678901234567.0123456789' AS DECIMAL(38,10))", 'double', {},
+                 id='wide-decimal-double'),
+]
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('expr,target,extra_conf', _coercion_bridge_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_other_stored_types_use_cpu_bridge(spark_tmp_path, expr, target,
+                                                           extra_conf, combined):
+    # The batch with the pair uses the CPU bridge and matches Spark; with combining on, the
+    # other field of the projection stays on the GPU.
+    data_path = spark_tmp_path + '/VARIANT_COERCION_BRIDGE_PARQUET'
+    sources = [('bigint', 'CAST(7 AS BIGINT)'), ('pair', expr), ('string', "'8'")]
+    _with_cpu_variant_session(
+        lambda spark: _write_coercion_variant_parquet(spark, data_path, sources))
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id', f"try_variant_get(v, '$.x', '{target}') AS x",
+            "try_variant_get(v, '$.x', 'bigint') AS x_bigint").orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet',
+        conf=_coercion_conf(combined, extra_conf), require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, True))
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('value', [
+    # [date] with the date's payload cut off, read as an int: Spark reads the payload and
+    # raises, cuDF reports a type mismatch, so the batch goes to the CPU bridge.
+    pytest.param(b'\x03\x01\x00\x01\x2c', id='truncated-date'),
+    pytest.param(b'\x03\x01\x00\x01\x3c', id='truncated-binary'),
+    # [timestamp in nanoseconds], which Spark 4.0 to 4.2 do not recognize.
+    pytest.param(b'\x03\x01\x00\x09\x48' + b'\x00' * 8, id='timestamp-nanos'),
+])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_other_stored_type_errors_preserved(value, combined):
+    from pyspark.sql.types import VariantVal
+
+    def do_it(spark):
+        rows = [(VariantVal(b'\x03\x01\x00\x02\x0c\x07', b'\x01\x00\x00'),),
+                (VariantVal(value, b'\x01\x00\x00'),)]
+        return spark.createDataFrame(rows, 'v variant').selectExpr(
+            "try_variant_get(v, '$[0]', 'int') AS x",
+            "try_variant_get(v, '$[0]', 'string') AS y").collect()
+
+    conf = {'spark.sql.adaptive.enabled': 'false',
+            'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            _combined_variant_get_key: str(combined).lower()}
+    error = 'UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT' if value[4] == 0x48 else 'MALFORMED_VARIANT'
+    assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
+    assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), error)
