@@ -1570,12 +1570,57 @@ def test_variant_combined_keeps_and_or_right_side_lazy(combined, use_filter):
                              f"{or_condition} AS or_value", f"{left} AS a",
                              "try_variant_get(v, '$.a', 'string') AS a_string")
 
-    # Constraint propagation would add isnotnull(v) to the filters, which has no GPU version.
+    # Constraint propagation adds isnotnull(v) in front of each filter, which runs on the GPU.
     assert_gpu_and_cpu_are_equal_collect(
         do_it,
         conf={'spark.sql.adaptive.enabled': 'false',
-              'spark.sql.constraintPropagation.enabled': 'false',
               _combined_variant_get_key: str(combined).lower()})
+
+
+def _assert_no_cpu_bridge(gpu_plan):
+    plan = gpu_plan.toString()
+    assert 'GpuCpuBridge' not in plan, 'Unexpected CPU bridge in GPU plan:\n' + plan
+
+
+@incompat
+@ignore_order(local=True)
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('query', ['predicate', 'is_not_null', 'is_null', 'project'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_null_checks_run_on_gpu(spark_tmp_path, combined, query):
+    # A filter on a Variant field makes Spark add isnotnull(v) to the filter. IS NULL and
+    # IS NOT NULL on a Variant column check only the row's own validity, so they run on the GPU
+    # rather than through the CPU bridge.
+    data_path = spark_tmp_path + '/VARIANT_NULL_CHECK_PARQUET'
+
+    def write(spark):
+        spark.sql("""
+          SELECT id, IF(id % 4 = 0, CAST(NULL AS VARIANT),
+                        parse_json(IF(id % 3 = 0, '{"b": 1}',
+                                      format_string('{"a": %d}', id)))) AS v
+          FROM range(200)
+        """).repartition(2).write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+
+    def do_it(spark):
+        df = spark.read.parquet(data_path)
+        if query == 'predicate':
+            return df.filter("try_variant_get(v, '$.a', 'int') > 50").selectExpr(
+                'id', "try_variant_get(v, '$.a', 'int') AS a")
+        if query == 'is_not_null':
+            return df.filter('v IS NOT NULL').selectExpr(
+                'id', "try_variant_get(v, '$.a', 'int') AS a")
+        if query == 'is_null':
+            return df.filter('v IS NULL').selectExpr('id')
+        return df.selectExpr('id', 'v IS NULL AS n', 'v IS NOT NULL AS nn')
+
+    conf = dict(_variant_parquet_conf)
+    conf[_combined_variant_get_key] = str(combined).lower()
+    exist = 'GpuProjectExec' if query == 'project' else 'GpuFilterExec'
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes=exist, conf=conf, require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_no_cpu_bridge(gpu))
 
 
 # Raw Variant objects for the object field lookup tests. Spark scans objects below 32 fields slot
