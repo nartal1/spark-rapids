@@ -28,8 +28,8 @@ import org.scalatest.funsuite.AnyFunSuite
 import org.apache.spark.sql.catalyst.expressions.{BoundReference, Literal}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.{DataType, DecimalType, IntegerType, TimestampNTZType,
-  TimestampType, VariantType}
+import org.apache.spark.sql.types.{DataType, DecimalType, DoubleType, IntegerType, StringType,
+  TimestampNTZType, TimestampType, VariantType}
 
 class GpuVariantGetMetaSuite extends AnyFunSuite {
   private def loadClass(name: String): Class[_] = Class.forName(name, false,
@@ -53,7 +53,7 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       val module = moduleClass.getField("MODULE$").get(null)
       Seq("isVariantCudfAvailable", "isVariantDecimalCudfAvailable",
           "isVariantMultiFieldCudfAvailable", "isVariantIntegerDecodeCudfAvailable",
-          "isVariantTypedExtractionCudfAvailable").foreach {
+          "isVariantTypedExtractionCudfAvailable", "isVariantTryCastCudfAvailable").foreach {
           probe =>
         withClue(probe) {
           assert(moduleClass.getMethod(probe).invoke(module) == java.lang.Boolean.TRUE)
@@ -331,5 +331,36 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(meta.canThisBeReplaced)
     val gpuExpression = meta.convertToGpu().asInstanceOf[GpuVariantGet]
     assert(gpuExpression.cpuFallback.timeZoneId.contains("Asia/Shanghai"))
+  }
+
+  test("the TRY cast probe needs the fused extraction, its options and the stored types") {
+    // The cuDF on the test classpath provides them.
+    assert(GpuVariantExtraction.hasTypedTryCastApis(loadClass))
+    assert(!GpuVariantExtraction.hasTypedTryCastApis(_ => throw new ClassNotFoundException))
+    assert(!GpuVariantExtraction.hasTypedTryCastApis(_ => throw new NoClassDefFoundError))
+    // An older cuDF: the fused extraction without the TRY cast overload, or no stored types.
+    assert(!GpuVariantExtraction.hasTypedTryCastApis { name =>
+      if (name == "ai.rapids.cudf.VariantLogicalType") throw new ClassNotFoundException(name)
+      else loadClass(name)
+    })
+    assert(fixtureApis(classOf[TypedUtils], check = GpuVariantExtraction.hasTypedExtractionApis))
+    assert(!fixtureApis(classOf[TypedUtils], check = GpuVariantExtraction.hasTypedTryCastApis))
+  }
+
+  test("try_variant_get converts other stored types on the GPU") {
+    val conf = new RapidsConf(Map(
+      RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+      RapidsConf.INCOMPATIBLE_OPS.key -> "true"))
+    Seq(StringType, DoubleType, IntegerType).foreach { target =>
+      withClue(target) {
+        val meta = GpuOverrides.wrapExpr(VariantGet(
+          BoundReference(0, VariantType, nullable = true), Literal("$.a"), target,
+          failOnError = false, timeZoneId = Some("UTC")), conf, None)
+        meta.tagForGpu()
+        assert(meta.canThisBeReplaced)
+        val gpu = meta.convertToGpu().asInstanceOf[GpuVariantGet]
+        assert(gpu.coercion == VariantCoercion.On)
+      }
+    }
   }
 }

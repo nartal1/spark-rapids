@@ -1172,4 +1172,269 @@ class GpuVariantGetSuite extends AnyFunSuite {
     val nonLiteralPath = BoundReference(0, StringType, nullable = false)
     assert(GpuVariantGet.parseSupportedPath(nonLiteralPath).isEmpty)
   }
+
+  // Spark's TRY cast of values stored as another type, on the GPU.
+
+  private val coerceAll = VariantCoercion.On
+
+  private def littleEndian(n: Long, width: Int): Array[Byte] =
+    Array.tabulate(width)(i => (n >> (8 * i)).toByte)
+  private def idField(bytes: Array[Byte]): Array[Byte] =
+    Array[Byte](2, 1, 0, 0, bytes.length.toByte) ++ bytes
+  private def leafDouble(d: Double): Array[Byte] =
+    Array[Byte](28) ++ littleEndian(java.lang.Double.doubleToRawLongBits(d), 8)
+  private def leafFloat(f: Float): Array[Byte] =
+    Array[Byte](56) ++ littleEndian(java.lang.Float.floatToRawIntBits(f).toLong, 4)
+  private def leafString(s: String): Array[Byte] = {
+    val utf8 = s.getBytes("UTF-8")
+    require(utf8.length < 64)
+    Array(((utf8.length << 2) | 1).toByte) ++ utf8
+  }
+  private def leafInt(n: Long, width: Int): Array[Byte] =
+    Array(Map(1 -> 12, 2 -> 16, 4 -> 20, 8 -> 24)(width).toByte) ++ littleEndian(n, width)
+  private def leafDecimal4(unscaled: Int, scale: Int): Array[Byte] =
+    Array[Byte](32, scale.toByte) ++ littleEndian(unscaled.toLong, 4)
+  private val leafUuid = Array[Byte](0x50) ++ (0 until 16).map(_.toByte)
+
+  // Every stored type cuDF or the GPU cast converts, or that always gives null, for a target
+  // other than STRING: integers of each width, booleans, doubles and floats with their edges,
+  // decimals, strings Spark parses or rejects for each target, UUIDs, objects and arrays, plus a
+  // Variant null. A missing path is added by the tests.
+  private val coercedLeaves: Seq[Array[Byte]] = Seq(
+    leafInt(42, 1), leafInt(-300, 2), leafInt(40000, 4), leafInt(3000000000L, 8),
+    leafInt(Long.MinValue, 8), Array[Byte](4), Array[Byte](8),
+    leafDouble(1.5), leafDouble(-2.5), leafDouble(1e10), leafDouble(-0.0), leafDouble(1e-5),
+    leafDouble(3e9), leafDouble(0.1), leafDouble(1.2345678901234567e17), leafDouble(Double.NaN),
+    leafDouble(Double.PositiveInfinity), leafDouble(Double.MinPositiveValue),
+    leafFloat(0.1f), leafFloat(1e10f), leafFloat(-0.0f), leafFloat(1.0e-5f), leafFloat(Float.NaN),
+    leafFloat(Float.NegativeInfinity), leafFloat(123456789f), leafFloat(1.0e7f),
+    leafDecimal4(150, 2), leafDecimal4(-5, 1), leafDecimal4(1234567, 3),
+    leafString("42"), leafString(" 42 "), leafString("\t7\n"), leafString("4.2"),
+    leafString("1."), leafString("1e3"), leafString("+5"), leafString("-0"),
+    leafString("127"), leafString("128"), leafString("32768"), leafString("2147483648"),
+    leafString("9223372036854775807"), leafString("9223372036854775808"), leafString(""),
+    leafString("abc"), leafString("true"), leafString(" yes "),
+    leafString("T"), leafString("n"), leafString("0"), leafString("1"), leafString("2"),
+    leafString("NaN"), leafString("Infinity"), leafString("-inf"), leafString("INF"),
+    leafString("1.5f"), leafString("1.5D"), leafString(".5"),
+    leafString("1e-400"), leafString("3.4028236e38"), leafString("hié"),
+    // Digits that need correct rounding.
+    leafString("0.1"), leafString("3.141592653589793238462643383279"),
+    leafString("9007199254740993"), leafString("123456789012345678901234567890"),
+    leafString("-1.5e-7"), leafString("1.0000001788139343"),
+    leafUuid, Array[Byte](2, 0, 0), Array[Byte](3, 0, 0), Array[Byte](0))
+
+  private val coercionTargets = Seq(BooleanType, ByteType, ShortType, IntegerType, LongType,
+    FloatType, DoubleType, StringType)
+
+  /** A value of Spark or of the GPU in one comparable form: floats by their bits. */
+  private def comparable(value: Any): Any = value match {
+    case null => null
+    case s: UTF8String => s.toString
+    case f: java.lang.Float => s"float ${java.lang.Float.floatToIntBits(f)}"
+    case d: java.lang.Double => s"double ${java.lang.Double.doubleToLongBits(d)}"
+    case b: java.lang.Byte => b.longValue
+    case s: java.lang.Short => s.longValue
+    case i: java.lang.Integer => i.longValue
+    case other => other
+  }
+
+  private def sparkRows(rows: Seq[Array[Byte]], dt: DataType): Seq[Any] =
+    rows.map { bytes =>
+      sparkResult(bytes, encodedMetadata, "$.id", dt) match {
+        case Right(v) => comparable(v)
+        case Left(condition) => fail(s"Spark raised $condition")
+      }
+    }
+
+  private def coercionTarget(
+      dt: DataType,
+      coercion: VariantCoercion = coerceAll): GpuVariantExtraction.TypedTarget =
+    GpuVariantGet.typedTarget("$.id", dt, coercion).get
+
+  private def withTryCastProbe[T](available: Option[Boolean])(f: => T): T = {
+    val previous = GpuVariantGet.tryCastCudfAvailableOverride
+    GpuVariantGet.tryCastCudfAvailableOverride = available
+    try f finally GpuVariantGet.tryCastCudfAvailableOverride = previous
+  }
+
+  test("the cuDF on the test classpath has the TRY cast, with the stored type IDs used here") {
+    // Otherwise the coercion tests below would only exercise the CPU fallback.
+    assert(GpuVariantExtraction.hasTypedTryCastApis(
+      name => Class.forName(name, false, getClass.getClassLoader)))
+    assert(GpuVariantGet.isVariantTryCastCudfAvailable)
+    assert(Seq(GpuVariantCoercion.ObjectType, GpuVariantCoercion.ArrayType,
+      GpuVariantCoercion.StringSource, GpuVariantCoercion.UuidSource) == Seq(0, 1, 5, 13))
+  }
+
+  test("targets ask for the TRY cast and the GPU cast of strings where it is Spark's") {
+    val off = VariantCoercion.Off
+    coercionTargets.foreach { dt =>
+      withClue(dt) {
+        assert(!GpuVariantGet.typedTarget("$.id", dt).get.sparkTryCast)
+        assert(!GpuVariantGet.typedTarget("$.id", dt, off).get.sparkTryCast)
+        assert(coercionTarget(dt).sparkTryCast)
+        // A cuDF without the TRY cast keeps the plain fused extraction.
+        withTryCastProbe(Some(false)) {
+          val target = coercionTarget(dt)
+          assert(!target.sparkTryCast && target.gpuCastSources.isEmpty)
+        }
+      }
+    }
+    import GpuVariantCoercion.StringSource
+    Seq(BooleanType, ByteType, ShortType, IntegerType, LongType).foreach { dt =>
+      assert(coercionTarget(dt).gpuCastSources == Set(StringSource))
+    }
+    // Strings to DOUBLE and FLOAT, and DOUBLE and FLOAT to STRING, are not Spark's on the GPU.
+    Seq(FloatType, DoubleType, StringType).foreach { dt =>
+      assert(coercionTarget(dt).gpuCastSources.isEmpty)
+    }
+    intercept[IllegalArgumentException] {
+      GpuVariantExtraction.TypedTarget("$.id", DType.INT32, false, false, Set(StringSource))
+    }
+  }
+
+  private def isLeaf(row: Array[Byte], headers: Int*): Boolean =
+    row.length > 5 && headers.contains(row(5) & 0xff)
+  private def isShortString(row: Array[Byte]): Boolean = row.length > 5 && (row(5) & 3) == 1
+
+  test("values of every other stored type match Spark's try_variant_get on the GPU") {
+    val rows = (coercedLeaves.map(idField) :+ emptyObject).toIndexedSeq
+    withVariant(rows) { variant =>
+      coercionTargets.foreach { dt =>
+        withClue(dt) {
+          // Objects and arrays read as STRING are JSON, which only the CPU writes, doubles and
+          // floats read as STRING need Java's text, and strings read as DOUBLE or FLOAT Java's
+          // parse.
+          val (gpuRows, cpuRows) = dt match {
+            case StringType => rows.partition(r => !isLeaf(r, 2, 3, 28, 56))
+            case FloatType | DoubleType => rows.partition(r => !isShortString(r))
+            case _ => (rows, Seq.empty)
+          }
+          withVariant(gpuRows) { gpuVariant =>
+            val gpu = typedOrFallback(gpuVariant, coercionTarget(dt))
+            assert(gpu.isDefined, "fell back to the CPU")
+            assert(gpu.get.map(comparable) == sparkRows(gpuRows, dt))
+          }
+          cpuRows.foreach { row =>
+            withVariant(gpuRows :+ row) { mixed =>
+              assert(typedOrFallback(mixed, coercionTarget(dt)).isEmpty)
+            }
+          }
+          // Without coercion, the same batch falls back as before.
+          assert(typedOrFallback(variant, coercionTarget(dt, VariantCoercion.Off)).isEmpty)
+        }
+      }
+    }
+  }
+
+  test("the second GPU step runs only for the stored types that need it") {
+    import GpuVariantCoercion.StringSource
+    def coverage(rows: Seq[Array[Byte]], dt: DataType): Option[Seq[Int]] =
+      withVariant(rows) { variant =>
+        GpuVariantExtraction.withTypedExtraction(variant, coercionTarget(dt),
+          GpuVariantGet.UnrecognizedPrimitiveTypeMask)(GpuVariantGet.typedCoverage)
+      }
+    val ints = (0 until 90).map(i => idField(leafInt(i, 1)))
+    val drifted = ints ++ Seq("10", "11", " 12 ", "x", "1.5").map(s => idField(leafString(s)))
+    // Values of the target's own type, overflow, a missing path and a Variant null need nothing.
+    assert(coverage(ints :+ idField(leafInt(300, 2)) :+ emptyObject :+ variantNull, ByteType)
+      .contains(Seq.empty))
+    // Strings in an integer or boolean field are cast on the GPU; UUIDs, objects and arrays are
+    // null.
+    assert(coverage(drifted, LongType).contains(Seq(StringSource)))
+    assert(coverage(drifted, BooleanType).contains(Seq(StringSource)))
+    assert(coverage(ints ++ Seq(leafUuid, Array[Byte](2, 0, 0), Array[Byte](3, 0, 0))
+      .map(idField), IntegerType).contains(Seq.empty))
+    // Integers, booleans and decimals read as STRING are converted by cuDF; doubles and floats
+    // need the CPU, as do strings read as DOUBLE.
+    val numbers = Seq(leafInt(1, 1), Array[Byte](4), leafDecimal4(5, 1)).map(idField)
+    assert(coverage(numbers, StringType).contains(Seq.empty))
+    assert(coverage(numbers :+ idField(leafDouble(1.5)), StringType).isEmpty)
+    assert(coverage(numbers :+ idField(leafFloat(0.5f)), StringType).isEmpty)
+    assert(coverage(drifted, DoubleType).isEmpty)
+    assert(coverage(ints :+ idField(leafDecimal4(5, 1)), DoubleType).contains(Seq.empty))
+    Seq(LongType, IntegerType, ShortType, BooleanType).foreach { dt =>
+      withVariant(drifted) { variant =>
+        val gpu = typedOrFallback(variant, coercionTarget(dt)).get
+        assert(gpu.map(comparable) == sparkRows(drifted, dt))
+      }
+    }
+    withVariant(drifted) { variant =>
+      assert(typedOrFallback(variant, coercionTarget(LongType)).get.takeRight(5) ==
+        Seq(10L, 11L, 12L, null, null))
+    }
+    // The GPU casts that keep strings read as DOUBLE or FLOAT, and DOUBLE or FLOAT read as
+    // STRING, on the CPU: Spark's Java 17 text and correctly rounded parse.
+    def sparkString(leaf: Array[Byte]) = sparkRows(Seq(idField(leaf)), StringType).head
+    assert(sparkString(leafDouble(1.2345678901234566e17)) == "1.23456789012345664E17")
+    assert(sparkString(leafDouble(Double.MinPositiveValue)) == "4.9E-324")
+    assert(sparkString(leafFloat(123456792f)) == "1.23456792E8")
+    def sparkParse(s: String, dt: DataType) = sparkRows(Seq(idField(leafString(s))), dt).head
+    assert(sparkParse("1.7976931348623158E308", DoubleType) == comparable(Double.MaxValue))
+    assert(sparkParse("0x1p3", DoubleType) == comparable(8.0))
+    assert(sparkParse("1.00000017881393432617187499", FloatType) ==
+      comparable(java.lang.Float.intBitsToFloat(1065353217)))
+  }
+
+  test("stored types whose payload Spark reads, or that Spark rejects, stay on the CPU") {
+    def leaf(id: Int, payload: Array[Byte]): Array[Byte] = Array((id << 2).toByte) ++ payload
+    val date = leaf(11, littleEndian(1, 4))
+    val timestamp = leaf(12, littleEndian(1000000, 8))
+    val timestampNtz = leaf(13, littleEndian(0, 8))
+    val binary = leaf(15, littleEndian(1, 4) :+ 7.toByte)
+    // Spark gives null for these with an integer target, but only after reading the payload: a
+    // truncated one raises MALFORMED_VARIANT, which cuDF does not check for a mismatched row.
+    Seq(date, timestampNtz, binary).foreach { bytes =>
+      assert(sparkResult(idField(bytes), encodedMetadata, "$.id", IntegerType) == Right(null))
+      assert(sparkResult(idField(bytes.take(1)), encodedMetadata, "$.id", IntegerType) ==
+        Left("MALFORMED_VARIANT"))
+    }
+    // A timestamp casts to an integer; nanosecond timestamps and TIME are unknown to Spark, but
+    // cuDF reports them as TIMESTAMP, TIMESTAMP_NTZ and TIME_NTZ.
+    assert(sparkResult(idField(timestamp), encodedMetadata, "$.id", LongType) == Right(1L))
+    Seq(17, 18, 19).foreach { id =>
+      assert(sparkResult(idField(leaf(id, new Array[Byte](8))), encodedMetadata, "$.id",
+        LongType) == Left("UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT"))
+    }
+    val others = Seq(date, date.take(1), timestamp, timestampNtz, binary, binary.take(1),
+      leaf(17, new Array[Byte](8)), leaf(18, new Array[Byte](8)), leaf(19, new Array[Byte](8)))
+    others.foreach { bytes =>
+      withClue(bytes.toSeq) {
+        withVariant(Seq(encodedValue, idField(bytes))) { variant =>
+          coercionTargets.foreach { dt =>
+            withClue(dt)(assert(typedOrFallback(variant, coercionTarget(dt)).isEmpty))
+          }
+        }
+      }
+    }
+    // Malformed values still raise Spark's error: an empty value and a truncated long string.
+    withVariant(Seq(encodedValue, Array.emptyByteArray)) { variant =>
+      coercionTargets.foreach { dt =>
+        withClue(dt)(assert(typedOrFallback(variant, coercionTarget(dt)).isEmpty))
+      }
+    }
+  }
+
+  test("doColumnar converts other stored types without the CPU when coercion is on") {
+    val rows = Seq(idField(leafInt(7, 1)), idField(leafString("8")), idField(leafDouble(2.5)),
+      emptyObject, variantNull)
+    withVariant(rows) { variant =>
+      withResource(new GpuColumnVector(VariantType, variant.copyToColumnVector())) { input =>
+        Seq(LongType -> Seq(7L, 8L, 2L, null, null),
+          BooleanType -> Seq(true, null, true, null, null)).foreach { case (dt, expected) =>
+          withClue(dt) {
+            // A null CPU fallback fails if the bridge is entered.
+            val expression = GpuVariantGet(Literal(0), "$.id", dt, null, coerceAll)
+            withResource(expression.doColumnar(input)) { result =>
+              withResource(result.copyToHost()) { host =>
+                assert(hostRows(host) == expected)
+              }
+            }
+            assert(sparkRows(rows, dt) == expected.map(comparable))
+          }
+        }
+      }
+    }
+  }
 }
