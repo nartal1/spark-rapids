@@ -138,6 +138,29 @@ private[rapids] object GpuVariantExtraction {
     }
   }
 
+  /**
+   * The TRY cast plus Spark's decimal targets: a static `extractTypedVariantFields(ColumnView,
+   * String[], DType[], boolean[], boolean[], int[] sparkDecimalPrecisions, long, boolean,
+   * boolean)` returning one result per path. A decimal path with a precision decodes as
+   * `try_variant_get` to `decimal(precision, -scale)` does.
+   */
+  def hasTypedDecimalApis(loadClass: String => Class[_]): Boolean = {
+    hasTypedTryCastApis(loadClass) && {
+      try {
+        val utils = loadClass("ai.rapids.cudf.VariantUtils")
+        val result = loadClass("ai.rapids.cudf.VariantOperationResult")
+        val flags = classOf[Array[Boolean]]
+        val extract = utils.getMethod("extractTypedVariantFields", classOf[ColumnView],
+          classOf[Array[String]], classOf[Array[DType]], flags, flags, classOf[Array[Int]],
+          java.lang.Long.TYPE, java.lang.Boolean.TYPE, java.lang.Boolean.TYPE)
+        extract.getReturnType == java.lang.reflect.Array.newInstance(result, 0).getClass &&
+          Modifier.isStatic(extract.getModifiers)
+      } catch {
+        case _: ClassNotFoundException | _: NoSuchMethodException | _: LinkageError => false
+      }
+    }
+  }
+
   private def hasApis(loadClass: String => Class[_], statusCastRequired: Boolean): Boolean = {
     try {
       val utils = loadClass("ai.rapids.cudf.VariantUtils")
@@ -318,15 +341,23 @@ private[rapids] object GpuVariantExtraction {
    * it can (see `GpuVariantCoercion`), and return the stored type of every row it leaves
    * TYPE_MISMATCH. `gpuCastSources` are the stored types, as `VariantLogicalType` IDs, whose
    * mismatched rows the plugin then converts with its own GPU cast; they need `sparkTryCast`.
+   *
+   * A nonzero `sparkDecimalPrecision` p, for a decimal `dtype` of scale -s, decodes the path as
+   * Spark's `decimal(p, s)`: a stored decimal is rescaled with HALF_UP, and one that does not fit
+   * is OVERFLOW; with `sparkTryCast`, integers and booleans are converted too. Zero keeps cuDF's
+   * plain decimal decode.
    */
   case class TypedTarget(
       path: String,
       dtype: DType,
       anyWidthInteger: Boolean,
       sparkTryCast: Boolean = false,
-      gpuCastSources: Set[Int] = Set.empty) {
+      gpuCastSources: Set[Int] = Set.empty,
+      sparkDecimalPrecision: Int = 0) {
     require(sparkTryCast || gpuCastSources.isEmpty,
       "converting mismatched rows on the GPU needs their stored types, which need sparkTryCast")
+    require(sparkDecimalPrecision == 0 || dtype.isDecimalType,
+      s"a Spark decimal precision needs a decimal target, got $dtype")
   }
 
   /**
@@ -524,7 +555,8 @@ private[rapids] object GpuVariantExtraction {
    * One owning typed result per target, with its status counts and without a status column,
    * from one native call. When any target has `sparkTryCast`, the call converts those targets
    * and returns the stored types of every path's mismatched rows; the overload with these
-   * options is only called then, so an older cuDF without it serves the other targets.
+   * options is only called then, so an older cuDF without it serves the other targets. Likewise
+   * the overload with Spark decimal precisions is only called when a target has one.
    */
   private def extractTyped(
       cudfVariant: ColumnView,
@@ -533,7 +565,11 @@ private[rapids] object GpuVariantExtraction {
     val paths = targets.map(_.path).toArray
     val dtypes = targets.map(_.dtype).toArray
     val anyWidthIntegers = targets.map(_.anyWidthInteger).toArray
-    if (targets.exists(_.sparkTryCast)) {
+    if (targets.exists(_.sparkDecimalPrecision > 0)) {
+      VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
+        targets.map(_.sparkTryCast).toArray, targets.map(_.sparkDecimalPrecision).toArray,
+        unknownTypeMask, false, targets.exists(_.sparkTryCast))
+    } else if (targets.exists(_.sparkTryCast)) {
       VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
         targets.map(_.sparkTryCast).toArray, unknownTypeMask, false, true)
     } else {

@@ -45,13 +45,14 @@ object VariantCoercion {
  * a BIGINT and a decimal its own DECIMAL(p, s), and evaluates `Cast(literal, target, TRY)` when
  * `Cast.canAnsiCast` allows the pair, else returns null. A UUID only casts to STRING, and an
  * object or array to STRING is its JSON. cuDF's fused extraction with `sparkTryCast` converts the
- * numeric and boolean pairs, and booleans, integers, decimals and UUIDs to STRING, itself; it
- * leaves the other rows TYPE_MISMATCH with their stored type. This object decides from the stored
+ * numeric and boolean pairs, and booleans, integers, decimals and UUIDs to STRING, itself; for a
+ * decimal target (with its Spark precision) that is decimals, integers and booleans. It leaves
+ * the other rows TYPE_MISMATCH with their stored type. This object decides from the stored
  * types which of those the GPU can still finish: some always give null, and strings the plugin
  * converts with its own cast. Any other mismatched row, and every MALFORMED_VARIANT or
  * UNKNOWN_TYPE row, needs the CPU.
  *
- * Two GPU casts are not Spark's, so those pairs stay on the CPU:
+ * These GPU casts are not Spark's, so those pairs stay on the CPU:
  * - DOUBLE and FLOAT to STRING: the GPU prints the shortest digits that read back as the value,
  *   while Java 17's `Double.toString` and `Float.toString`, which Spark uses, print more digits
  *   for some values (1.23456789012345664E17, 1.23456792E8), and the GPU prints 5.0E-324 for
@@ -61,6 +62,15 @@ object VariantCoercion {
  *   1.7976931348623158E308 infinite where Java rounds to `Double.MaxValue`), a FLOAT is the
  *   DOUBLE rounded again (1.00000017881393432617187499 rounds up where Java rounds down), and it
  *   does not read Java's hexadecimal floats (0x1p3).
+ * - STRING to DECIMAL: Spark parses with `java.math.BigDecimal`, which reads any Unicode digit
+ *   (Arabic-Indic U+0661 U+0662 is 12) and throws, even in `try_variant_get`, for an exponent
+ *   it cannot represent (`1e2147483647`); the GPU parse returns null for both, and for some
+ *   strings with an exponent and surrounding whitespace that Spark reads, and rounds others
+ *   differently (`+980.452013675E-12` as DECIMAL(28,10) is 1.0E-9 in Spark, 1.00E-8 on the GPU).
+ * - DOUBLE and FLOAT to DECIMAL: Spark converts the digits of `Double.toString`, while the GPU
+ *   cast uses others (0.0005417633169827369 as DECIMAL(38,37) is ...3369 in Spark and ...33699
+ *   on the GPU), and its non-ANSI mode returns a wrapped value instead of null for some values
+ *   that overflow (1e20 as DECIMAL(9,2) gives 4134894.08).
  *
  * Only cuDF builds with the TRY cast reach this object, so it may refer to `VariantLogicalType`.
  */
@@ -89,7 +99,8 @@ private[rapids] object GpuVariantCoercion {
    * where that cast gives Spark's TRY result: a STRING to BOOLEAN and the integers. cuDF
    * converts every other numeric and boolean pair itself, except a decimal it cannot round
    * provably as Java does to FLOAT or DOUBLE; the GPU cast from a decimal is not Java's
-   * `BigDecimal.doubleValue` either, so those rows stay on the CPU.
+   * `BigDecimal.doubleValue` either, so those rows stay on the CPU. A decimal target has none:
+   * the GPU casts from STRING, DOUBLE and FLOAT are not Spark's (see above).
    */
   def gpuCastSources(target: DataType): Set[Int] = target match {
     case BooleanType | ByteType | ShortType | IntegerType | LongType => Set(StringSource)

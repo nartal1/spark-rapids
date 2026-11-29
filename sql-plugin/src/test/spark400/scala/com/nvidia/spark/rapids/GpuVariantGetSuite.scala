@@ -35,7 +35,7 @@ import org.apache.spark.sql.catalyst.expressions.{BoundReference, Literal}
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{BinaryType, BooleanType, ByteType, DataType, DateType,
-  DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType,
+  Decimal, DecimalType, DoubleType, FloatType, IntegerType, LongType, ShortType, StringType,
   TimestampNTZType, TimestampType, VariantType}
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 
@@ -1236,6 +1236,7 @@ class GpuVariantGetSuite extends AnyFunSuite {
     case b: java.lang.Byte => b.longValue
     case s: java.lang.Short => s.longValue
     case i: java.lang.Integer => i.longValue
+    case d: Decimal => d.toJavaBigDecimal
     case other => other
   }
 
@@ -1432,6 +1433,211 @@ class GpuVariantGetSuite extends AnyFunSuite {
               }
             }
             assert(sparkRows(rows, dt) == expected.map(comparable))
+          }
+        }
+      }
+    }
+  }
+
+  // Spark's decimal targets in the fused extraction.
+
+  private def leafDecimal(unscaled: BigInt, scale: Int, width: Int): Array[Byte] =
+    Array(Map(4 -> 32, 8 -> 36, 16 -> 40)(width).toByte, scale.toByte) ++
+      Array.tabulate(width)(i => ((unscaled >> (8 * i)) & 255).toByte)
+
+  private val decimalTargets = Seq(DecimalType(1, 0), DecimalType(9, 2), DecimalType(18, 4),
+    DecimalType(19, 0), DecimalType(38, 10), DecimalType(38, 38))
+
+  private def withTypedDecimalProbe[T](available: Option[Boolean])(f: => T): T = {
+    val previous = GpuVariantGet.typedDecimalCudfAvailableOverride
+    GpuVariantGet.typedDecimalCudfAvailableOverride = available
+    try f finally GpuVariantGet.typedDecimalCudfAvailableOverride = previous
+  }
+
+  // Every stored type that cuDF decodes to a Spark decimal, or that always gives null: decimals
+  // of each width with HALF_UP ties of both signs, values that overflow some targets before or
+  // after rounding and the width extremes; integers of each width; booleans; a Variant null;
+  // UUIDs, objects and arrays. A missing path is added by the tests.
+  private val decimalLeaves: Seq[Array[Byte]] = {
+    val ten = BigInt(10)
+    Seq(
+      leafDecimal(12345, 2, 4), leafDecimal(-12345, 2, 4), leafDecimal(5, 1, 4),
+      leafDecimal(-5, 1, 4), leafDecimal(15, 2, 4), leafDecimal(-15, 2, 4),
+      leafDecimal(125, 3, 4), leafDecimal(-125, 3, 4), leafDecimal(99995, 3, 4),
+      leafDecimal(999999999, 0, 4), leafDecimal(-999999999, 9, 4), leafDecimal(0, 0, 4),
+      leafDecimal(0, 9, 4), leafDecimal(-4999, 4, 4), leafDecimal(9999999995L, 3, 8),
+      leafDecimal(ten.pow(18) - 1, 0, 8), leafDecimal(-(ten.pow(18) - 1), 18, 8),
+      leafDecimal(BigInt("123456789012345678"), 4, 8), leafDecimal(5, 0, 8),
+      leafDecimal(ten.pow(38) - 1, 0, 16), leafDecimal(-(ten.pow(38) - 1), 38, 16),
+      leafDecimal(ten.pow(37) * 5, 38, 16), leafDecimal(1, 38, 16), leafDecimal(15, 38, 16),
+      leafDecimal(BigInt("12345678901234567890123"), 10, 16),
+      leafDecimal(BigInt("9223372036854775808"), 0, 16), leafDecimal(-(ten.pow(19)), 0, 16),
+      leafInt(0, 1), leafInt(9, 1), leafInt(-10, 1), leafInt(127, 1), leafInt(-300, 2),
+      leafInt(99999, 4), leafInt(1000000000, 4), leafInt(Long.MaxValue, 8),
+      leafInt(Long.MinValue, 8), leafInt(-999999999999999999L, 8),
+      Array[Byte](4), Array[Byte](8), Array[Byte](0),
+      leafUuid, Array[Byte](2, 0, 0), Array[Byte](3, 0, 0))
+  }
+
+  test("the cuDF on the test classpath decodes Spark decimals in the fused extraction") {
+    // Otherwise the decimal tests below would only exercise the raw route.
+    assert(GpuVariantExtraction.hasTypedDecimalApis(
+      name => Class.forName(name, false, getClass.getClassLoader)))
+    assert(GpuVariantGet.isVariantTypedDecimalCudfAvailable)
+    val target = coercionTarget(DecimalType(18, 4))
+    assert(target.dtype == DType.create(DType.DTypeEnum.DECIMAL64, -4))
+    assert(target.sparkDecimalPrecision == 18 && target.sparkTryCast)
+    assert(!target.anyWidthInteger && target.gpuCastSources.isEmpty)
+    assert(coercionTarget(DecimalType(9, 2)).dtype == DType.create(DType.DTypeEnum.DECIMAL32, -2))
+    assert(coercionTarget(DecimalType(38, 38)).dtype ==
+      DType.create(DType.DTypeEnum.DECIMAL128, -38))
+    // Without coercion the decimal still decodes as Spark's, but other stored types do not
+    // convert.
+    val off = coercionTarget(DecimalType(18, 4), VariantCoercion.Off)
+    assert(off.sparkDecimalPrecision == 18 && !off.sparkTryCast)
+    // An older cuDF keeps the raw extraction and GpuVariantDecimal.
+    withTypedDecimalProbe(Some(false)) {
+      decimalTargets.foreach { dt =>
+        assert(GpuVariantGet.typedTarget("$.id", dt, coerceAll).isEmpty)
+      }
+    }
+    intercept[IllegalArgumentException] {
+      GpuVariantExtraction.TypedTarget("$.id", DType.INT64, false, sparkDecimalPrecision = 18)
+    }
+  }
+
+  test("decimal targets match Spark's try_variant_get on the GPU for every converted type") {
+    val rows = (decimalLeaves.map(idField) :+ emptyObject).toIndexedSeq
+    withVariant(rows) { variant =>
+      decimalTargets.foreach { dt =>
+        withClue(dt) {
+          val gpu = typedOrFallback(variant, coercionTarget(dt))
+          assert(gpu.isDefined, "fell back to the CPU")
+          assert(gpu.get.map(comparable) == sparkRows(rows, dt))
+          // A SQL-null parent hides a row.
+          withParentNulls(variant, Set(0, rows.length - 1)) { nullable =>
+            val expected = sparkRows(rows, dt).zipWithIndex.map { case (v, i) =>
+              if (i == 0 || i == rows.length - 1) null else v
+            }
+            assert(typedOrFallback(nullable, coercionTarget(dt)).map(_.map(comparable))
+              .contains(expected))
+          }
+          // No mismatched row needs the second GPU step.
+          GpuVariantExtraction.withTypedExtraction(variant, coercionTarget(dt),
+              GpuVariantGet.UnrecognizedPrimitiveTypeMask) { extraction =>
+            assert(GpuVariantGet.typedCoverage(extraction).contains(Seq.empty))
+          }
+        }
+      }
+    }
+    // Ties round half up, away from zero, and rounding can overflow.
+    def spark(leaf: Array[Byte], dt: DecimalType) = sparkRows(Seq(idField(leaf)), dt).head
+    assert(spark(leafDecimal(-15, 2, 4), DecimalType(9, 1)) == new java.math.BigDecimal("-0.2"))
+    assert(spark(leafDecimal(5, 1, 4), DecimalType(1, 0)) == new java.math.BigDecimal("1"))
+    assert(spark(leafDecimal(99995, 3, 4), DecimalType(4, 2)) == null)
+    assert(spark(Array[Byte](4), DecimalType(38, 38)) == null)
+    assert(spark(leafUuid, DecimalType(9, 2)) == null)
+  }
+
+  test("decimal targets without coercion decode decimals, missing paths and Variant nulls") {
+    val decimals = decimalLeaves.filter(b => Set(32, 36, 40).contains(b(0) & 0xff))
+    val rows = (decimals.map(idField) :+ emptyObject :+ variantNull :+ idField(Array[Byte](0)))
+      .toIndexedSeq
+    withVariant(rows) { variant =>
+      decimalTargets.foreach { dt =>
+        withClue(dt) {
+          val off = coercionTarget(dt, VariantCoercion.Off)
+          assert(typedOrFallback(variant, off).map(_.map(comparable)).contains(
+            sparkRows(rows, dt)))
+        }
+      }
+    }
+    // Integers and booleans need the TRY cast.
+    Seq(leafInt(7, 1), Array[Byte](4)).foreach { leaf =>
+      withVariant(Seq(idField(leaf), emptyObject)) { variant =>
+        decimalTargets.foreach { dt =>
+          assert(typedOrFallback(variant, coercionTarget(dt, VariantCoercion.Off)).isEmpty)
+          assert(typedOrFallback(variant, coercionTarget(dt)).isDefined)
+        }
+      }
+    }
+  }
+
+  test("decimal targets send strings, doubles, floats and payload-reading types to the CPU") {
+    def leaf(id: Int, payload: Array[Byte]): Array[Byte] = Array((id << 2).toByte) ++ payload
+    val date = leaf(11, littleEndian(1, 4))
+    val timestamp = leaf(12, littleEndian(1000000, 8))
+    val timestampNtz = leaf(13, littleEndian(0, 8))
+    val binary = leaf(15, littleEndian(1, 4) :+ 7.toByte)
+    // Spark parses strings and converts doubles and floats through Java's text, which the GPU
+    // casts do not match; it reads the payload of a date, a TIMESTAMP_NTZ or a binary before
+    // returning null, and converts a timestamp.
+    assert(sparkRows(Seq(idField(leafString("1.5"))), DecimalType(9, 2)).head ==
+      new java.math.BigDecimal("1.50"))
+    assert(sparkRows(Seq(idField(leafDouble(1.005))), DecimalType(9, 2)).head ==
+      new java.math.BigDecimal("1.01"))
+    Seq(date, timestampNtz, binary).foreach { bytes =>
+      assert(sparkResult(idField(bytes), encodedMetadata, "$.id", DecimalType(9, 2)) ==
+        Right(null))
+      assert(sparkResult(idField(bytes.take(1)), encodedMetadata, "$.id", DecimalType(9, 2)) ==
+        Left("MALFORMED_VARIANT"))
+    }
+    val cpuOnly = Seq(leafString("1.5"), leafString("12"), leafString(""), leafDouble(1.5),
+      leafDouble(Double.NaN), leafFloat(0.5f), date, date.take(1), timestamp, timestampNtz,
+      binary, binary.take(1), leaf(17, new Array[Byte](8)), leaf(18, new Array[Byte](8)),
+      leaf(19, new Array[Byte](8)))
+    val clean = decimalLeaves.take(5).map(idField) :+ emptyObject
+    cpuOnly.foreach { bytes =>
+      withClue(bytes.toSeq) {
+        withVariant(clean :+ idField(bytes)) { variant =>
+          decimalTargets.foreach { dt =>
+            withClue(dt)(assert(typedOrFallback(variant, coercionTarget(dt)).isEmpty))
+          }
+        }
+      }
+    }
+  }
+
+  test("malformed decimals still raise Spark's error for decimal targets") {
+    val ten = BigInt(10)
+    // More digits, or a larger scale, than the width allows, which Spark's checkDecimal
+    // rejects, and truncated values.
+    val malformed = Seq(leafDecimal(1234567890, 0, 4), leafDecimal(1, 10, 4),
+      leafDecimal(ten.pow(18), 0, 8), leafDecimal(1, 19, 8), leafDecimal(ten.pow(38), 0, 16),
+      leafDecimal(1, 39, 16), leafDecimal(5, 1, 4).take(4), leafDecimal(5, 1, 16).take(9))
+    malformed.foreach { bytes =>
+      withClue(bytes.toSeq) {
+        decimalTargets.foreach { dt =>
+          assert(sparkResult(idField(bytes), encodedMetadata, "$.id", dt) ==
+            Left("MALFORMED_VARIANT"))
+        }
+        withVariant(Seq(idField(leafDecimal(5, 1, 4)), idField(bytes))) { variant =>
+          decimalTargets.foreach { dt =>
+            withClue(dt)(assert(typedOrFallback(variant, coercionTarget(dt)).isEmpty))
+          }
+        }
+      }
+    }
+  }
+
+  test("doColumnar decodes decimal targets without the CPU") {
+    val rows = Seq(idField(leafDecimal(1235, 3, 4)), idField(leafInt(7, 1)),
+      idField(Array[Byte](4)), idField(leafDecimal(10000000, 0, 4)), emptyObject, variantNull,
+      idField(leafUuid), idField(Array[Byte](2, 0, 0)))
+    withVariant(rows) { variant =>
+      withParentNulls(variant, Set(7)) { nullable =>
+        withResource(new GpuColumnVector(VariantType, nullable.copyToColumnVector())) { input =>
+          val dt = DecimalType(9, 2)
+          // A null CPU fallback fails if the bridge is entered.
+          val expression = GpuVariantGet(Literal(0), "$.id", dt, null, coerceAll)
+          withResource(expression.doColumnar(input)) { result =>
+            assert(result.getType == DType.create(DType.DTypeEnum.DECIMAL32, -2))
+            withResource(result.copyToHost()) { host =>
+              val expected = Seq("1.24", "7.00", "1.00", null, null, null, null, null)
+                .map(s => Option(s).map(new java.math.BigDecimal(_)).orNull)
+              assert(hostRows(host) == expected)
+              assert(sparkRows(rows.take(7), dt) == expected.take(7))
+            }
           }
         }
       }
