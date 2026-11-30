@@ -162,7 +162,8 @@ case class GpuMultiVariantGet(child: Expression, fields: Seq[VariantFieldSpec])(
 
   override def doColumnar(input: GpuColumnVector): ColumnVector = {
     GpuVariantMultiExtraction.evaluate(input.getBase, fields.map(f => (f.path, f.dataType)),
-        maxPathsPerCall, maxExtraBytesPerCall, coercion = coercion) { slots =>
+        maxPathsPerCall, maxExtraBytesPerCall, coercion = coercion,
+        timeZoneIds = fields.map(f => Option(f.cpuFallback).flatMap(_.timeZoneId))) { slots =>
       GpuVariantGet.evaluateOnCpu(input, bridgeFor(slots))
     }
   }
@@ -314,10 +315,10 @@ private[rapids] object GpuVariantMultiExtraction {
   /**
    * Device bytes one fused path needs per row besides its string payload: the native call's
    * temporaries, 9 bytes, and its typed output, which is the value or, for a string, its offset,
-   * plus one byte for the stored type of a TRY cast target. Its validity adds one bit.
+   * plus one byte for the stored type of a target that returns it. Its validity adds one bit.
    */
-  private[rapids] def typedBytesPerRow(dtype: DType, sparkTryCast: Boolean = false): Long =
-    9L + (if (dtype == DType.STRING) 4 else dtype.getSizeInBytes) + (if (sparkTryCast) 1 else 0)
+  private[rapids] def typedBytesPerRow(dtype: DType, sourceTypes: Boolean = false): Long =
+    9L + (if (dtype == DType.STRING) 4 else dtype.getSizeInBytes) + (if (sourceTypes) 1 else 0)
 
   /**
    * Distinct fused targets ordered step by step like `orderPaths`, and then by type, so that the
@@ -352,7 +353,8 @@ private[rapids] object GpuVariantMultiExtraction {
     var extraBytes = 0L
     targets.foreach { target =>
       val nextExtraBytes =
-        extraBytes + rows * typedBytesPerRow(target.dtype, target.sparkTryCast) + (rows + 7) / 8
+        extraBytes + rows * typedBytesPerRow(target.dtype, target.returnsSourceTypes) +
+          (rows + 7) / 8
       if (current.isEmpty) {
         current += target
       } else if (current.length >= maxPathsPerCall || nextExtraBytes > maxExtraBytesPerCall) {
@@ -384,7 +386,8 @@ private[rapids] object GpuVariantMultiExtraction {
    * the batch is not covered. The uncovered fields are passed to `cpuEval` in field order, once,
    * after every extraction has been released; it returns a STRUCT column with one child per
    * uncovered field, in that order. An input layout that cuDF cannot view sends every field to
-   * `cpuEval`. Every fused field converts values stored as another type as `coercion` says.
+   * `cpuEval`. Every fused field converts values stored as another type as `coercion` says, in
+   * its session time zone from `timeZoneIds` (one per field; empty when no field needs one).
    */
   def evaluate(
       variantStruct: ColumnView,
@@ -395,8 +398,11 @@ private[rapids] object GpuVariantMultiExtraction {
         GpuVariantGet.decodeVariantField,
       decodeTyped: GpuVariantExtraction.TypedExtraction => Option[ColumnVector] =
         GpuVariantGet.decodeTypedField,
-      coercion: VariantCoercion = VariantCoercion.Off)
+      coercion: VariantCoercion = VariantCoercion.Off,
+      timeZoneIds: Seq[Option[String]] = Seq.empty)
       (cpuEval: Seq[Int] => ColumnVector): ColumnVector = {
+    require(timeZoneIds.isEmpty || timeZoneIds.length == fields.length,
+      s"expected one time zone per field, got ${timeZoneIds.length} for ${fields.length} fields")
     val rows = variantStruct.getRowCount
     withResource(new Array[ColumnVector](fields.length)) { decoded =>
       if (GpuVariantExtraction.supportsLayout(variantStruct)) {
@@ -404,7 +410,8 @@ private[rapids] object GpuVariantMultiExtraction {
           mutable.LinkedHashMap.empty[GpuVariantExtraction.TypedTarget, mutable.ArrayBuffer[Int]]
         val slotsByPath = mutable.LinkedHashMap.empty[String, mutable.ArrayBuffer[Int]]
         fields.zipWithIndex.foreach { case ((path, dt), i) =>
-          GpuVariantGet.typedTargetIfAvailable(path, dt, coercion) match {
+          val timeZoneId = timeZoneIds.lift(i).flatten
+          GpuVariantGet.typedTargetIfAvailable(path, dt, coercion, timeZoneId) match {
             case Some(target) =>
               slotsByTarget.getOrElseUpdate(target, mutable.ArrayBuffer.empty[Int]) += i
             case None =>

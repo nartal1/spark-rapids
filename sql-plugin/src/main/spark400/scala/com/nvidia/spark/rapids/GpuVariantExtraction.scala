@@ -340,12 +340,23 @@ private[rapids] object GpuVariantExtraction {
    * `sparkTryCast` has cuDF convert a value stored as another type as Spark's TRY cast does where
    * it can (see `GpuVariantCoercion`), and return the stored type of every row it leaves
    * TYPE_MISMATCH. `gpuCastSources` are the stored types, as `VariantLogicalType` IDs, whose
-   * mismatched rows the plugin then converts with its own GPU cast; they need `sparkTryCast`.
+   * mismatched rows the plugin then converts with its own GPU cast; they need the stored types,
+   * which `sparkTryCast` and `sourceTypes` ask for.
    *
    * A nonzero `sparkDecimalPrecision` p, for a decimal `dtype` of scale -s, decodes the path as
    * Spark's `decimal(p, s)`: a stored decimal is rescaled with HALF_UP, and one that does not fit
    * is OVERFLOW; with `sparkTryCast`, integers and booleans are converted too. Zero keeps cuDF's
    * plain decimal decode.
+   *
+   * `sourceTypes` asks for the stored type of every TYPE_MISMATCH row without `sparkTryCast`,
+   * which cuDF accepts only for the types it converts.
+   *
+   * `timestamp` marks Spark's TIMESTAMP target, which cuDF has no TRY cast to. Its `dtype` is
+   * STRING, with `sourceTypes`: the fused call decodes the strings, which JSON-derived values
+   * hold and the plugin casts in the session time zone `timeZoneId`, and reports the values
+   * stored as timestamps, which one more call decodes (see `GpuVariantCoercion.decodeTimestamps`).
+   * Only such a target has a time zone. `gpuCastSources` holds STRING where the plugin's cast of
+   * a string to a timestamp gives Spark's result in that zone.
    */
   case class TypedTarget(
       path: String,
@@ -353,11 +364,22 @@ private[rapids] object GpuVariantExtraction {
       anyWidthInteger: Boolean,
       sparkTryCast: Boolean = false,
       gpuCastSources: Set[Int] = Set.empty,
-      sparkDecimalPrecision: Int = 0) {
-    require(sparkTryCast || gpuCastSources.isEmpty,
-      "converting mismatched rows on the GPU needs their stored types, which need sparkTryCast")
+      sparkDecimalPrecision: Int = 0,
+      sourceTypes: Boolean = false,
+      timeZoneId: Option[String] = None,
+      timestamp: Boolean = false) {
+    require(returnsSourceTypes || gpuCastSources.isEmpty,
+      "converting mismatched rows on the GPU needs their stored types, which need sparkTryCast " +
+        "or sourceTypes")
     require(sparkDecimalPrecision == 0 || dtype.isDecimalType,
       s"a Spark decimal precision needs a decimal target, got $dtype")
+    require(!timestamp || (dtype == DType.STRING && sourceTypes && !sparkTryCast),
+      s"a TIMESTAMP target decodes STRING with its stored types and no TRY cast, got $dtype " +
+        s"with sourceTypes $sourceTypes and sparkTryCast $sparkTryCast")
+    require(timeZoneId.isEmpty || timestamp, s"only a TIMESTAMP target has a time zone")
+
+    /** Whether cuDF returns the stored types of this target's mismatched rows. */
+    def returnsSourceTypes: Boolean = sparkTryCast || sourceTypes
   }
 
   /**
@@ -381,18 +403,20 @@ private[rapids] object GpuVariantExtraction {
     def statusCounts: Array[Long] = result.getStatusCounts
 
     /**
-     * For a `sparkTryCast` target, the number of TYPE_MISMATCH rows of each stored type, indexed
-     * by `VariantLogicalType` ID; they came back with the status counts. None for other targets.
+     * For a target that returns them (`TypedTarget.returnsSourceTypes`), the number of
+     * TYPE_MISMATCH rows of each stored type, indexed by `VariantLogicalType` ID; they came back
+     * with the status counts. None for other targets.
      */
     def sourceTypeCounts: Option[Array[Long]] =
-      if (target.sparkTryCast) Option(result.getSourceTypeCounts) else None
+      if (target.returnsSourceTypes) Option(result.getSourceTypeCounts) else None
 
     /**
-     * For a `sparkTryCast` target, each row's stored type when its status is TYPE_MISMATCH, and
-     * `VariantOperationResult.NO_SOURCE_TYPE` otherwise: a non-nullable UINT8 column, borrowed.
+     * For a target that returns them, each row's stored type when its status is TYPE_MISMATCH,
+     * and `VariantOperationResult.NO_SOURCE_TYPE` otherwise: a non-nullable UINT8 column,
+     * borrowed.
      */
     def getSourceTypes: ColumnVector = {
-      require(target.sparkTryCast, s"$path was extracted without its stored types")
+      require(target.returnsSourceTypes, s"$path was extracted without its stored types")
       result.getSourceTypes
     }
 
@@ -405,10 +429,12 @@ private[rapids] object GpuVariantExtraction {
 
     /**
      * Calls `f` with this path decoded as exactly `dtype` by one more fused call, without any
-     * conversion, with that call's status counts. The extraction is borrowed only for the call.
+     * conversion, with that call's status counts, and with the stored types of the rows that did
+     * not decode when `sourceTypes` is set. The extraction is borrowed only for the call.
      */
-    def withStoredDecode[T](dtype: DType)(f: TypedExtraction => T): T = {
-      val stored = TypedTarget(path, dtype, false)
+    def withStoredDecode[T](dtype: DType, sourceTypes: Boolean = false)(
+        f: TypedExtraction => T): T = {
+      val stored = TypedTarget(path, dtype, false, sourceTypes = sourceTypes)
       withResource(extractTyped(cudfVariant, Seq(stored), unknownTypeMask)) { results =>
         f(new TypedExtraction(results.head, cudfVariant, stored, checks, unknownTypeMask))
       }
@@ -561,10 +587,11 @@ private[rapids] object GpuVariantExtraction {
 
   /**
    * One owning typed result per target, with its status counts and without a status column,
-   * from one native call. When any target has `sparkTryCast`, the call converts those targets
-   * and returns the stored types of every path's mismatched rows; the overload with these
-   * options is only called then, so an older cuDF without it serves the other targets. Likewise
-   * the overload with Spark decimal precisions is only called when a target has one.
+   * from one native call. When any target has `sparkTryCast`, the call converts those targets;
+   * when any target returns its stored types (`sparkTryCast` or `sourceTypes`), the call returns
+   * the stored types of every path's mismatched rows. The overload with these options is only
+   * called then, so an older cuDF without it serves the other targets. Likewise the overload
+   * with Spark decimal precisions is only called when a target has one.
    */
   private def extractTyped(
       cudfVariant: ColumnView,
@@ -573,11 +600,12 @@ private[rapids] object GpuVariantExtraction {
     val paths = targets.map(_.path).toArray
     val dtypes = targets.map(_.dtype).toArray
     val anyWidthIntegers = targets.map(_.anyWidthInteger).toArray
+    val sourceTypes = targets.exists(_.returnsSourceTypes)
     if (targets.exists(_.sparkDecimalPrecision > 0)) {
       VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
         targets.map(_.sparkTryCast).toArray, targets.map(_.sparkDecimalPrecision).toArray,
-        unknownTypeMask, false, targets.exists(_.sparkTryCast))
-    } else if (targets.exists(_.sparkTryCast)) {
+        unknownTypeMask, false, sourceTypes)
+    } else if (sourceTypes) {
       VariantUtils.extractTypedVariantFields(cudfVariant, paths, dtypes, anyWidthIntegers,
         targets.map(_.sparkTryCast).toArray, unknownTypeMask, false, true)
     } else {

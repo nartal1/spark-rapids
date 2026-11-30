@@ -186,6 +186,7 @@ class GpuVariantGetSuite extends AnyFunSuite {
           case DType.FLOAT32 => host.getFloat(i)
           case DType.FLOAT64 => host.getDouble(i)
           case DType.STRING => host.getJavaString(i)
+          case DType.TIMESTAMP_MICROSECONDS => host.getLong(i)
           case t if t.isDecimalType => host.getBigDecimal(i)
           case other => fail(s"unexpected type $other")
         }
@@ -1133,10 +1134,11 @@ class GpuVariantGetSuite extends AnyFunSuite {
 
   test("supported Variant target types") {
     Seq(BooleanType, ByteType, ShortType, IntegerType, LongType, FloatType, DoubleType,
-      StringType, DecimalType(1, 0), DecimalType(9, 2), DecimalType(38, 38)).foreach { dataType =>
+      StringType, TimestampType, DecimalType(1, 0), DecimalType(9, 2),
+      DecimalType(38, 38)).foreach { dataType =>
       assert(GpuVariantGet.isSupportedTargetType(dataType))
     }
-    Seq(BinaryType, DateType, TimestampType, TimestampNTZType).foreach { dataType =>
+    Seq(BinaryType, DateType, TimestampNTZType).foreach { dataType =>
       assert(!GpuVariantGet.isSupportedTargetType(dataType))
     }
     // OSS's low-level constructor permits precision zero; a vendor may reject it earlier.
@@ -1835,6 +1837,221 @@ class GpuVariantGetSuite extends AnyFunSuite {
                 .map(s => Option(s).map(new java.math.BigDecimal(_)).orNull)
               assert(hostRows(host) == expected)
               assert(sparkRows(rows.take(7), dt) == expected.take(7))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Spark's try_variant_get to TIMESTAMP on the GPU.
+
+  // The plugin loads the time zone database when an executor starts; the GPU parses strings in
+  // a session time zone only once it has.
+  private lazy val timeZoneDbLoaded: Unit =
+    com.nvidia.spark.rapids.jni.GpuTimeZoneDB.cacheDatabase()
+
+  private def leafTimestamp(micros: Long, id: Int = 12): Array[Byte] =
+    Array((id << 2).toByte) ++ littleEndian(micros, 8)
+
+  private val timestampZones = Seq("UTC", "America/Los_Angeles", "Asia/Kolkata")
+
+  // Strings in the formats Spark reads, and some it does not, as the plugin's string cast was
+  // checked against CPU Spark.
+  private val timestampStrings = Seq("2026-11-29T10:00:00Z", "2026-11-29T10:00:00.123Z",
+    "2026-11-29t10:00:00z", "2026-11-29T10:00:00+00:00", "2026-11-29T10:00:00-08:00",
+    "2026-11-29T10:00:00+05:30", "2026-11-29T10:00:00+0530", "2026-11-29T10:00:00 UTC",
+    "2026-11-29T10:00:00 America/New_York", "2026-11-29T10:00:00.", "2026-11-29T10:00:00.1",
+    "2026-11-29T10:00:00.123456", "2026-11-29T10:00:00.1234567", "2026-11-29T10:00:00.123456789",
+    "2026-11-29 10:00:00", "2026-11-29 10:00", "2026-1-2 3:4:5", "2026-11-29", "2026-11-29T",
+    "2026-11", "2026", "+2026-11-29", "-0001-01-01", "1582-10-10", "9999-12-31T23:59:59.999999Z",
+    "294247-01-10T04:00:54.775807Z", "294247-01-10T04:00:54.775808Z",
+    " 2026-11-29T10:00:00Z ", "\t2026-11-29 10:00:00\n", "\u00012026-11-29\u001f", "", " ",
+    "abc", "null", "2026-13-01", "2026-02-30T00:00:00", "2026-11-29T25:00:00",
+    "2026-12-31T23:59:60Z", "2026/11/29", "2026-11-29T10:00:00+25:00", "2026-11-29T10:00:00ZZ",
+    "2026-03-08T02:30:00", "2026-11-01T01:30:00", "2026-03-29T02:30:00", "2026-10-25T02:30:00")
+
+  /** Spark's try_variant_get of each row's `$.id` as TIMESTAMP in session time zone `zone`. */
+  private def sparkTimestamps(rows: Seq[Array[Byte]], zone: String): Seq[Any] = {
+    val cpu = VariantGet(BoundReference(0, VariantType, nullable = true), Literal("$.id"),
+      TimestampType, failOnError = false, timeZoneId = Some(zone))
+    rows.map(row => cpu.eval(InternalRow(new VariantVal(row, encodedMetadata))))
+  }
+
+  private def timestampTarget(
+      zone: String,
+      coercion: VariantCoercion = coerceAll): GpuVariantExtraction.TypedTarget = {
+    timeZoneDbLoaded
+    GpuVariantGet.typedTarget("$.id", TimestampType, coercion, Some(zone)).get
+  }
+
+  test("TIMESTAMP targets return stored types and cast strings where the GPU parses the zone") {
+    import GpuVariantCoercion.StringSource
+    // Whole-hour fixed offsets are in the GPU parser's time zone database too.
+    (timestampZones ++ Seq("Z", "Europe/Berlin", "-08:00", "GMT+8", "Etc/GMT-3")).foreach { zone =>
+      withClue(zone) {
+        val target = timestampTarget(zone)
+        // cuDF has no TRY cast to a timestamp: the path is decoded as STRING, whose values the
+        // plugin casts, and the stored types of the other rows are asked for on their own.
+        assert(target.timestamp && target.dtype == DType.STRING && !target.anyWidthInteger)
+        assert(target.sourceTypes && !target.sparkTryCast && target.returnsSourceTypes)
+        assert(target.gpuCastSources == Set(StringSource))
+        assert(target.timeZoneId.contains(zone))
+      }
+    }
+    // The GPU parser rejects a fixed offset that is not a whole hour, so those strings need the
+    // CPU.
+    Seq("+05:30", "UTC+05:30").foreach { zone =>
+      withClue(zone)(assert(timestampTarget(zone).gpuCastSources.isEmpty))
+    }
+    assert(!GpuVariantCoercion.gpuParsesStringsIn("+05:30"))
+    assert(GpuVariantCoercion.gpuParsesStringsIn("America/Los_Angeles"))
+    // So does spark.rapids.sql.castStringToTimestamp.enabled=false, and a target without a zone.
+    assert(timestampTarget("UTC", VariantCoercion.On.copy(castStringToTimestamp = false))
+      .gpuCastSources.isEmpty)
+    assert(GpuVariantGet.typedTarget("$.id", TimestampType, coerceAll).get.gpuCastSources.isEmpty)
+    // Without coercion every batch is evaluated on the CPU.
+    assert(GpuVariantGet.typedTarget("$.id", TimestampType, VariantCoercion.Off, Some("UTC"))
+      .isEmpty)
+    // A cuDF without the stored types cannot tell TIMESTAMP_NTZ values apart.
+    withTryCastProbe(Some(false)) {
+      assert(GpuVariantGet.typedTarget("$.id", TimestampType, coerceAll, Some("UTC")).isEmpty)
+      assert(!GpuVariantGet.isVariantTypedTimestampCudfAvailable)
+    }
+    assert(GpuVariantGet.isVariantTypedTimestampCudfAvailable)
+    intercept[IllegalArgumentException] {
+      GpuVariantExtraction.TypedTarget("$.id", DType.INT64, false, timeZoneId = Some("UTC"))
+    }
+    intercept[IllegalArgumentException] {
+      GpuVariantExtraction.TypedTarget("$.id", DType.STRING, false,
+        gpuCastSources = Set(StringSource))
+    }
+    // A TIMESTAMP target is a STRING decode with its stored types and without the TRY cast.
+    intercept[IllegalArgumentException] {
+      GpuVariantExtraction.TypedTarget("$.id", DType.TIMESTAMP_MICROSECONDS, false,
+        sourceTypes = true, timestamp = true)
+    }
+    intercept[IllegalArgumentException] {
+      GpuVariantExtraction.TypedTarget("$.id", DType.STRING, false, timestamp = true)
+    }
+    intercept[IllegalArgumentException] {
+      GpuVariantExtraction.TypedTarget("$.id", DType.STRING, false, sparkTryCast = true,
+        sourceTypes = true, timestamp = true)
+    }
+  }
+
+  test("stored timestamps, strings and values Spark reads as null match Spark on the GPU") {
+    val stored = Seq(0L, 1L, -1L, 1764410400123456L, -62135596800000000L, Long.MaxValue,
+      Long.MinValue).map(micros => idField(leafTimestamp(micros)))
+    val strings = timestampStrings.map(s => idField(leafString(s)))
+    // Booleans, UUIDs, objects and arrays are null, as are a missing path and a Variant null.
+    val nulls = Seq(idField(Array[Byte](4)), idField(Array[Byte](8)), idField(leafUuid),
+      idField(Array[Byte](2, 0, 0)), idField(Array[Byte](3, 0, 0)), emptyObject, variantNull)
+    val rows = (stored ++ strings ++ nulls).toIndexedSeq
+    timestampZones.foreach { zone =>
+      withClue(zone) {
+        Seq(rows, stored, strings, nulls, strings ++ nulls).foreach { batch =>
+          withVariant(batch) { variant =>
+            val gpu = typedOrFallback(variant, timestampTarget(zone))
+            assert(gpu.isDefined, "fell back to the CPU")
+            assert(gpu.get == sparkTimestamps(batch, zone))
+          }
+        }
+      }
+    }
+    def spark(s: String, zone: String) = sparkTimestamps(Seq(idField(leafString(s))), zone).head
+    assert(spark("1970-01-01T00:00:01Z", "America/Los_Angeles") == 1000000L)
+    assert(spark("1970-01-01 00:00:00", "America/Los_Angeles") == 28800000000L)
+    assert(spark("1970-01-01", "Asia/Kolkata") == -19800000000L)
+    assert(spark("abc", "UTC") == null)
+    assert(sparkTimestamps(nulls, "UTC").forall(_ == null))
+    // Strings that Spark reads, so the batches above convert values and not only nulls.
+    assert(sparkTimestamps(strings, "UTC").count(_ != null) > 30)
+  }
+
+  test("TIMESTAMP_NTZ, numbers, dates, binaries and unknown or malformed values need the CPU") {
+    def leaf(id: Int, payload: Array[Byte]): Array[Byte] = Array((id << 2).toByte) ++ payload
+    val ntz = idField(leafTimestamp(0L, id = 13))
+    // cuDF decodes a TIMESTAMP_NTZ value as a timestamp, but Spark shifts it by the session time
+    // zone; in UTC that is no shift, but such values still need the CPU there.
+    assert(sparkTimestamps(Seq(ntz), "America/Los_Angeles") == Seq(28800000000L))
+    assert(sparkTimestamps(Seq(ntz), "UTC") == Seq(0L))
+    // Spark converts numbers as seconds and dates at midnight in the session time zone.
+    assert(sparkTimestamps(Seq(idField(leafInt(42, 1))), "UTC") == Seq(42000000L))
+    assert(sparkTimestamps(Seq(idField(leaf(11, littleEndian(1, 4)))), "UTC") ==
+      Seq(86400000000L))
+    val others = Seq(ntz, idField(leafInt(42, 1)), idField(leafInt(1L << 40, 8)),
+      idField(leafDouble(1.5)), idField(leafFloat(2.5f)), idField(leafDecimal4(150, 2)),
+      idField(leaf(11, littleEndian(1, 4))), idField(leaf(15, littleEndian(1, 4) :+ 7.toByte)),
+      // TIME and the nanosecond timestamps, which Spark rejects, and a truncated timestamp.
+      idField(leaf(17, new Array[Byte](8))), idField(leaf(18, new Array[Byte](8))),
+      idField(leaf(19, new Array[Byte](8))), idField(leaf(12, new Array[Byte](3))),
+      idField(leaf(13, new Array[Byte](3))), Array.emptyByteArray)
+    val clean = Seq(idField(leafTimestamp(5L)), idField(leafString("2026-11-29")), emptyObject)
+    timestampZones.foreach { zone =>
+      others.foreach { row =>
+        withClue(s"$zone ${row.toSeq}") {
+          withVariant(clean :+ row) { variant =>
+            assert(typedOrFallback(variant, timestampTarget(zone)).isEmpty)
+          }
+          withVariant(Seq(row)) { variant =>
+            assert(typedOrFallback(variant, timestampTarget(zone)).isEmpty)
+          }
+        }
+      }
+    }
+  }
+
+  test("strings read as TIMESTAMP need the CPU where the GPU does not parse them as Spark") {
+    timeZoneDbLoaded
+    val mixed = Seq(idField(leafString("2026-11-29T10:00:00Z")), idField(leafTimestamp(7L)))
+    withVariant(mixed) { variant =>
+      assert(typedOrFallback(variant, timestampTarget("+05:30")).isEmpty)
+      assert(typedOrFallback(variant,
+        timestampTarget("UTC", VariantCoercion.On.copy(castStringToTimestamp = false))).isEmpty)
+      assert(typedOrFallback(variant, timestampTarget("UTC")).get ==
+        sparkTimestamps(mixed, "UTC"))
+    }
+    // Stored timestamps need no string cast, so they stay on the GPU in any zone and with the
+    // config disabled.
+    val stored = Seq(idField(leafTimestamp(7L)), emptyObject, variantNull, idField(Array[Byte](4)))
+    withVariant(stored) { variant =>
+      Seq("+05:30", "UTC", "America/Los_Angeles").foreach { zone =>
+        assert(typedOrFallback(variant, timestampTarget(zone)).get ==
+          sparkTimestamps(stored, zone))
+      }
+      assert(typedOrFallback(variant,
+        timestampTarget("UTC", VariantCoercion.On.copy(castStringToTimestamp = false))).get ==
+        sparkTimestamps(stored, "UTC"))
+    }
+    // The one string the GPU reads otherwise than Spark, which the cast's config gates: the
+    // instant of Long.MinValue microseconds.
+    val min = Seq(idField(leafString("-290308-12-21T19:59:05.224192Z")))
+    assert(sparkTimestamps(min, "UTC") == Seq(Long.MinValue))
+    withVariant(min)(v => assert(typedOrFallback(v, timestampTarget("UTC")).get == Seq(null)))
+  }
+
+  test("doColumnar reads TIMESTAMP targets in the session time zone without the CPU") {
+    timeZoneDbLoaded
+    val rows = Seq(idField(leafTimestamp(1500000L)), idField(leafString("1970-01-01 00:00:00")),
+      idField(leafString("1970-01-01T00:00:01Z")), idField(leafString("x")),
+      idField(Array[Byte](4)), emptyObject, variantNull, idField(leafTimestamp(9L)))
+    assert(sparkTimestamps(rows, "America/Los_Angeles").take(3) ==
+      Seq(1500000L, 28800000000L, 1000000L))
+    timestampZones.foreach { zone =>
+      withClue(zone) {
+        // The CPU fallback reads a column that the bridge's batch lacks, so it fails if entered.
+        val cpu = VariantGet(BoundReference(1, VariantType, nullable = true), Literal("$.id"),
+          TimestampType, failOnError = false, timeZoneId = Some(zone))
+        val expected = sparkTimestamps(rows, zone).dropRight(1) :+ null
+        withVariant(rows) { variant =>
+          withParentNulls(variant, Set(rows.length - 1)) { nullable =>
+            withResource(new GpuColumnVector(VariantType, nullable.copyToColumnVector())) {
+              input =>
+                val expression = GpuVariantGet(Literal(0), "$.id", TimestampType, cpu, coerceAll)
+                withResource(expression.doColumnar(input)) { result =>
+                  withResource(result.copyToHost())(host => assert(hostRows(host) == expected))
+                }
             }
           }
         }

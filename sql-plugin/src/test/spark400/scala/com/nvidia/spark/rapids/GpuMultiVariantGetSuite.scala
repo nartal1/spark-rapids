@@ -40,7 +40,7 @@ import org.apache.spark.sql.rapids.{GpuAnd, GpuOr}
 import org.apache.spark.sql.rapids.catalyst.expressions.GpuEquivalentExpressions
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, Decimal, DecimalType,
   DoubleType, FloatType, IntegerType, LongType, ShortType, StringType, StructField, StructType,
-  VariantType}
+  TimestampType, VariantType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 
@@ -191,6 +191,7 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
             case DoubleType => host.getDouble(i)
             case StringType => host.getJavaString(i)
             case _: DecimalType => host.getBigDecimal(i)
+            case TimestampType => host.getLong(i)
             case other => fail(s"unexpected type $other")
           }
         }
@@ -1180,10 +1181,90 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     assert(replaced.coercion == coerce)
   }
 
+  test("TIMESTAMP fields read stored timestamps and strings in their own zones, combined") {
+    com.nvidia.spark.rapids.jni.GpuTimeZoneDB.cacheDatabase()
+    def ts(micros: Long, id: Int = 12): Array[Byte] = Array((id << 2).toByte) ++
+      ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putLong(micros).array
+    // $.c stored timestamps; $.p and $.s strings, with booleans, objects and arrays, which are
+    // null; $.b integers; $.h a TIMESTAMP_NTZ and $.x a double, which need the CPU.
+    val input = Seq(
+      Some(obj("c" -> ts(1500000L), "p" -> str("2026-11-29T10:00:00Z"),
+        "s" -> str("2026-11-29 10:00:00"), "b" -> int8(7), "h" -> ts(5L), "x" -> dbl(1.5))),
+      Some(obj("c" -> ts(-1L), "p" -> str("2026-11-29"), "s" -> str("bad"), "b" -> int8(8))),
+      Some(obj("c" -> variantNull, "p" -> variantTrue, "s" -> obj())),
+      None,
+      Some(obj()),
+      Some(obj("c" -> ts(9L), "p" -> str(" 2026-03-08T02:30:00 "), "s" -> arr(int8(1)),
+        "h" -> ts(0L, id = 13))))
+    def get(path: String, dt: DataType, zone: String): VariantGet =
+      VariantGet(BoundReference(0, VariantType, nullable = true), Literal(path), dt,
+        failOnError = false, timeZoneId = Some(zone))
+    val la = "America/Los_Angeles"
+    val gets = Seq(get("$.c", TimestampType, "UTC"), get("$.c", TimestampType, la),
+      get("$.p", TimestampType, "UTC"), get("$.p", TimestampType, "Asia/Kolkata"),
+      get("$.s", TimestampType, la), get("$.p", StringType, "UTC"), get("$.b", LongType, "UTC"),
+      get("$.h", TimestampType, "UTC"), get("$.x", TimestampType, "UTC"),
+      get("$.missing", TimestampType, la))
+    val cpuSlots = Seq(7, 8)
+    def spark(g: VariantGet): Seq[Any] = input.map { row =>
+      g.eval(InternalRow(row.map(new VariantVal(_, metadata)).orNull)) match {
+        case s: UTF8String => s.toString
+        case other => other
+      }
+    }
+    Seq(1, 16).foreach { maxPaths =>
+      withClue(s"maxPathsPerCall=$maxPaths") {
+        val calls = mutable.ArrayBuffer[Seq[Int]]()
+        val values = withResource(variantColumn(input)) { variant =>
+          withResource(GpuVariantMultiExtraction.evaluate(variant,
+              gets.map(g => (GpuVariantGet.parseSupportedPath(g.path).get, g.dataType)),
+              maxPaths, DefaultExtraBytes, coercion = VariantCoercion.On,
+              timeZoneIds = gets.map(_.timeZoneId)) { slots =>
+            calls += slots
+            val children = slots.map { i =>
+              withResource(GpuScalar.from(null, gets(i).dataType)) { s =>
+                ColumnVector.fromScalar(s, input.length)
+              }
+            }
+            withResource(children)(c => ColumnVector.makeStruct(input.length, c: _*))
+          }) { result =>
+            gets.indices.map { i =>
+              withResource(result.getChildColumnView(i))(hostValues(_, gets(i).dataType))
+            }
+          }
+        }
+        assert(calls.toSeq == Seq(cpuSlots))
+        gets.indices.filterNot(cpuSlots.contains).foreach { i =>
+          withClue(gets(i))(assert(values(i) == spark(gets(i))))
+        }
+        // The zones matter: the same strings and stored values differ by zone where Spark's do.
+        assert(values(2) != values(3) && values(0) == values(1))
+      }
+    }
+    // The combined expression, with the CPU bridge for $.h and $.x, matches Spark everywhere.
+    val expression = GpuMultiVariantGet(inputRef, gets.map { g =>
+      VariantFieldSpec(GpuVariantGet.parseSupportedPath(g.path).get, g.dataType, g)
+    })(16, DefaultExtraBytes, VariantCoercion.On)
+    withBatch(input) { batch =>
+      withResource(expression.columnarEval(batch)) { result =>
+        gets.zipWithIndex.foreach { case (g, i) =>
+          withClue(g) {
+            val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
+              hostValues(child, g.dataType)
+            }
+            assert(combined == spark(g))
+          }
+        }
+      }
+    }
+  }
+
   test("a TRY cast target plans one more byte per row for its stored types") {
     import GpuVariantMultiExtraction.typedBytesPerRow
-    assert(typedBytesPerRow(DType.INT64, sparkTryCast = true) == 18)
-    assert(typedBytesPerRow(DType.STRING, sparkTryCast = true) == 14)
+    assert(typedBytesPerRow(DType.INT64, sourceTypes = true) == 18)
+    assert(typedBytesPerRow(DType.STRING, sourceTypes = true) == 14)
+    // A TIMESTAMP target returns its stored types without the TRY cast.
+    assert(typedBytesPerRow(DType.TIMESTAMP_MICROSECONDS, sourceTypes = true) == 18)
     // A decimal plans its storage width.
     assert(typedBytesPerRow(DType.create(DType.DTypeEnum.DECIMAL32, -2), true) == 14)
     assert(typedBytesPerRow(DType.create(DType.DTypeEnum.DECIMAL128, -10), true) == 26)

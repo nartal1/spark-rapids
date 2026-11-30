@@ -36,7 +36,7 @@ import org.apache.spark.sql.catalyst.expressions.{BoundReference, Expression, Li
 import org.apache.spark.sql.catalyst.expressions.variant.VariantGet
 import org.apache.spark.sql.rapids.catalyst.expressions.{GpuCombinable, GpuExpressionCombiner}
 import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DecimalType, DoubleType,
-  FloatType, IntegerType, LongType, ShortType, StringType, VariantType}
+  FloatType, IntegerType, LongType, ShortType, StringType, TimestampType, VariantType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.unsafe.types.{UTF8String, VariantVal}
 
@@ -57,7 +57,7 @@ case class GpuVariantGetMeta(
     if (!GpuVariantGet.isSupportedTargetType(expr.targetType)) {
       willNotWorkOnGpu(s"target type ${expr.targetType.simpleString} is not supported; " +
         "supported types are boolean, tinyint, smallint, int, bigint, float, double, string, " +
-        "and decimal with nonnegative scale")
+        "timestamp, and decimal with nonnegative scale")
     }
 
     GpuVariantGet.parseSupportedPath(expr.path) match {
@@ -80,6 +80,10 @@ case class GpuVariantGetMeta(
       willNotWorkOnGpu("decimal targets need VariantUtils.castVariantValueWithStatus and " +
         "VariantOperationStatus.ROW_NULL, or the fused extraction with Spark decimal " +
         "precisions, which this cuDF Java lacks")
+    } else if (expr.targetType == TimestampType &&
+        !GpuVariantGet.isVariantTypedTimestampCudfAvailable) {
+      willNotWorkOnGpu("timestamp targets need the fused extraction with the stored types of " +
+        "mismatched rows (VariantOperationResult.getSourceTypes), which this cuDF Java lacks")
     }
 
     if (!conf.isCpuBridgeEnabled) {
@@ -92,10 +96,11 @@ case class GpuVariantGetMeta(
     val cpuFallback = expr.copy(
       child = BoundReference(0, expr.child.dataType, expr.child.nullable))
     // Doubles and floats read as STRING are converted with the plugin's cast of a floating-point
-    // value to a string, so they follow its config; other stored types and targets are not.
-    val coercion =
-      if (conf.isCastFloatToStringEnabled) VariantCoercion.On
-      else VariantCoercion.On.copy(castFloatToString = false)
+    // value to a string, and strings read as TIMESTAMP with its cast of a string to a timestamp,
+    // so they follow those casts' configs; other stored types and targets are unaffected.
+    val coercion = VariantCoercion(enabled = true,
+      castFloatToString = conf.isCastFloatToStringEnabled,
+      castStringToTimestamp = conf.isCastStringToTimestampEnabled)
     GpuVariantGet(lhs, path, expr.targetType, cpuFallback, coercion)
   }
 }
@@ -144,7 +149,8 @@ case class GpuVariantGet(
     if (!GpuVariantExtraction.supportsLayout(input.getBase)) {
       GpuVariantGet.evaluateOnCpu(input, fallbackBridge)
     } else {
-      GpuVariantGet.typedTargetIfAvailable(path, dataType, coercion) match {
+      val timeZoneId = Option(cpuFallback).flatMap(_.timeZoneId)
+      GpuVariantGet.typedTargetIfAvailable(path, dataType, coercion, timeZoneId) match {
         case Some(target) =>
           GpuVariantExtraction.withTypedExtraction(input.getBase, target,
               GpuVariantGet.UnrecognizedPrimitiveTypeMask)(GpuVariantGet.decodeTypedField)
@@ -175,7 +181,7 @@ object GpuVariantGet extends Logging {
 
   def isSupportedTargetType(dt: DataType): Boolean = dt match {
     case BooleanType | ByteType | ShortType | IntegerType | LongType | FloatType |
-        DoubleType | StringType => true
+        DoubleType | StringType | TimestampType => true
     case target: DecimalType => GpuVariantDecimal.isSupportedTargetType(target)
     case _ => false
   }
@@ -263,6 +269,17 @@ object GpuVariantGet extends Logging {
       }
     }
 
+  /**
+   * Whether the fused extraction returns the stored types of mismatched rows and decodes
+   * microsecond timestamps, which a TIMESTAMP target needs: cuDF converts nothing to a
+   * timestamp, so the target decodes STRING and the stored types say which other rows are
+   * timestamps to decode, which are null and which need the CPU. cuDF decodes microsecond
+   * timestamps in the fused extraction since 26.12, and the stored types came after that, so the
+   * TRY cast probe answers for both.
+   */
+  def isVariantTypedTimestampCudfAvailable: Boolean =
+    isVariantTypedExtractionCudfAvailable && isVariantTryCastCudfAvailable
+
   @volatile private var variantTypedDecimalCudfAvailable = false
 
   // Lets tests force the fused decimal probe's answer; None asks cuDF.
@@ -292,17 +309,28 @@ object GpuVariantGet extends Logging {
    * `coercion` enabled and a cuDF that has the TRY cast, values stored as another type are
    * converted as Spark does, by cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`);
    * a STRING target also converts doubles and floats when `coercion.castFloatToString` allows.
+   *
+   * A TIMESTAMP target (`TypedTarget.timestamp`) decodes the path as STRING with the stored types
+   * of the rows it leaves mismatched, since cuDF has no TRY cast to a timestamp, and carries the
+   * session time zone `timeZoneId`, in which the plugin casts the strings; values stored as
+   * timestamps are decoded by one more call (see `GpuVariantCoercion.decodeTimestamps`). It
+   * needs `coercion` and a cuDF with the stored types, else None: the meta keeps such a plan on
+   * the CPU, and without coercion every batch is evaluated on the CPU.
    */
   private[rapids] def typedTarget(
       path: String,
       dt: DataType,
-      coercion: VariantCoercion = VariantCoercion.Off)
+      coercion: VariantCoercion = VariantCoercion.Off,
+      timeZoneId: Option[String] = None)
       : Option[GpuVariantExtraction.TypedTarget] = {
     val tryCast = coercion.enabled && isVariantTryCastCudfAvailable
     def target(dtype: DType, anyWidthInteger: Boolean = false, decimalPrecision: Int = 0) = {
       val gpuCastSources =
-        if (tryCast) GpuVariantCoercion.gpuCastSources(dt, coercion.castFloatToString)
-        else Set.empty[Int]
+        if (tryCast) {
+          GpuVariantCoercion.gpuCastSources(dt, castFloatToString = coercion.castFloatToString)
+        } else {
+          Set.empty[Int]
+        }
       Some(GpuVariantExtraction.TypedTarget(path, dtype, anyWidthInteger, tryCast,
         gpuCastSources, decimalPrecision))
     }
@@ -316,6 +344,12 @@ object GpuVariantGet extends Logging {
       case dec: DecimalType if GpuVariantDecimal.isSupportedTargetType(dec) &&
           isVariantTypedDecimalCudfAvailable =>
         target(DecimalUtil.createCudfDecimal(dec), decimalPrecision = dec.precision)
+      case TimestampType if tryCast =>
+        Some(GpuVariantExtraction.TypedTarget(path, DType.STRING, anyWidthInteger = false,
+          gpuCastSources =
+            GpuVariantCoercion.gpuCastSources(dt,
+              castStringToTimestamp = coercion.castStringToTimestamp, timeZoneId = timeZoneId),
+          sourceTypes = true, timeZoneId = timeZoneId, timestamp = true))
       case _ => None
     }
   }
@@ -324,9 +358,11 @@ object GpuVariantGet extends Logging {
   private[rapids] def typedTargetIfAvailable(
       path: String,
       dt: DataType,
-      coercion: VariantCoercion = VariantCoercion.Off)
+      coercion: VariantCoercion = VariantCoercion.Off,
+      timeZoneId: Option[String] = None)
       : Option[GpuVariantExtraction.TypedTarget] =
-    if (isVariantTypedExtractionCudfAvailable) typedTarget(path, dt, coercion) else None
+    if (isVariantTypedExtractionCudfAvailable) typedTarget(path, dt, coercion, timeZoneId)
+    else None
 
   /** Whether extractions over the same input can be combined into one multi-path call. */
   def isVariantMultiFieldCudfAvailable: Boolean = multiFieldCudfAvailableOverride.getOrElse {
@@ -371,6 +407,9 @@ object GpuVariantGet extends Logging {
         withResource(withResource(decoded)(normalizeIntegers)) { logicalLongs =>
           if (covered(logicalLongs)) Some(narrowInteger(logicalLongs, dt)) else None
         }
+      // Only the fused extraction tells a TIMESTAMP from a TIMESTAMP_NTZ value; without it, a
+      // TIMESTAMP target is kept on the CPU at planning, and any batch that reaches here is too.
+      case TimestampType => None
       case other =>
         throw new IllegalArgumentException(s"unsupported variant target type: $other")
     }
@@ -460,13 +499,16 @@ object GpuVariantGet extends Logging {
    * The decoded value of a fused extraction as an owning column, or None when any row needs
    * Spark's CPU semantics, so that the caller evaluates the field on the CPU. Mismatched rows
    * that the plugin's GPU cast converts are converted here, unless their stored values turn out
-   * malformed. See `typedCoverage`.
+   * malformed. See `typedCoverage`; a TIMESTAMP target also needs
+   * `GpuVariantCoercion.decodeTimestamps`.
    */
   private[rapids] def decodeTypedField(
       extraction: GpuVariantExtraction.TypedExtraction): Option[ColumnVector] =
     NvtxRegistry.VARIANT_DECODE {
       typedCoverage(extraction).flatMap { sources =>
-        if (sources.isEmpty) {
+        if (extraction.target.timestamp) {
+          GpuVariantCoercion.decodeTimestamps(extraction, sources)
+        } else if (sources.isEmpty) {
           Some(extraction.getValue.incRefCount())
         } else {
           GpuVariantCoercion.convertMismatched(extraction, sources)
@@ -481,8 +523,9 @@ object GpuVariantGet extends Logging {
    * `decodeAnyWidthInteger` decide for a raw extraction: a row stays on the GPU when it decoded,
    * has a SQL-null parent, is a missing path or is a Variant null, and for an integer, Spark
    * decimal or TRY cast target also when it overflows, which Spark's try cast returns as NULL. A
-   * type mismatch stays on the GPU only for a TRY cast target, when every mismatched row has a
-   * stored type that Spark converts to null or that the GPU cast converts
+   * type mismatch stays on the GPU only for a TRY cast target or one that returns its stored
+   * types (a TIMESTAMP), when every mismatched row has a stored type that Spark converts to null
+   * or that the GPU cast converts
    * (`GpuVariantCoercion.sourcesToCast`). Any other status needs Spark's semantics: an invalid
    * conversion, malformed bytes, which Spark reports even in a try (for a decimal target also a
    * stored decimal that Spark's `checkDecimal` rejects), or UNKNOWN_TYPE. The extraction
@@ -502,9 +545,9 @@ object GpuVariantGet extends Logging {
         counts(id) == 0 || TypedCoveredStatuses(id) ||
           (id == overflowId && (target.anyWidthInteger || target.sparkTryCast ||
             target.sparkDecimalPrecision > 0)) ||
-          (id == mismatchId && target.sparkTryCast)
+          (id == mismatchId && target.returnsSourceTypes)
       }
-      // Only read when the statuses allow it, so a target without TRY cast never asks for them.
+      // Only read when the statuses allow it, so a target without them never asks for them.
       def sourcesToCast: Option[Seq[Int]] =
         if (counts.lift(mismatchId).getOrElse(0L) == 0) Some(Seq.empty)
         else GpuVariantCoercion.sourcesToCast(extraction)

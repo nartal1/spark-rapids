@@ -277,11 +277,9 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
     assert(!meta.canThisBeReplaced)
   }
 
-  test("timestamps, strict mode, and disabled gates stay on the CPU") {
-    Seq(TimestampType, TimestampNTZType).foreach { target =>
-      assertRejected(targetType = target)
-    }
-    Seq(IntegerType, DecimalType(10, 2), DecimalType(38, 38)).foreach { target =>
+  test("TIMESTAMP_NTZ targets, strict mode, and disabled gates stay on the CPU") {
+    assertRejected(targetType = TimestampNTZType)
+    Seq(IntegerType, TimestampType, DecimalType(10, 2), DecimalType(38, 38)).foreach { target =>
       assertRejected(targetType = target, strict = true)
       assertRejected(targetType = target, bridge = false)
       assertRejected(targetType = target, incompatible = false)
@@ -432,5 +430,37 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       "false")) == Set(StringSource))
     // Fields planned with the cast enabled and disabled are not combined.
     assert(new VariantGetCombiner(disabled) != new VariantGetCombiner(enabled))
+  }
+
+  test("try_variant_get to TIMESTAMP runs on the GPU in the session time zone") {
+    def plan(zone: String, settings: (String, String)*): GpuVariantGet = {
+      val conf = new RapidsConf(Map(
+        RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+        RapidsConf.INCOMPATIBLE_OPS.key -> "true") ++ settings)
+      val meta = GpuOverrides.wrapExpr(VariantGet(
+        BoundReference(0, VariantType, nullable = true), Literal("$.a"), TimestampType,
+        failOnError = false, timeZoneId = Some(zone)), conf, None)
+      meta.tagForGpu()
+      assert(meta.canThisBeReplaced)
+      meta.convertToGpu().asInstanceOf[GpuVariantGet]
+    }
+    Seq("UTC", "America/Los_Angeles").foreach { zone =>
+      withClue(zone) {
+        val gpu = plan(zone)
+        assert(gpu.dataType == TimestampType && gpu.coercion == VariantCoercion.On)
+        assert(gpu.cpuFallback.timeZoneId.contains(zone))
+        val typed = GpuVariantGet.typedTargetIfAvailable(gpu.path, TimestampType, gpu.coercion,
+          gpu.cpuFallback.timeZoneId).get
+        assert(typed.sourceTypes && typed.timeZoneId.contains(zone))
+      }
+    }
+    // With the plugin's string to timestamp cast disabled, strings are converted on the CPU, but
+    // the expression stays on the GPU for values stored as timestamps.
+    val disabled = plan("UTC", RapidsConf.ENABLE_CAST_STRING_TO_TIMESTAMP.key -> "false")
+    assert(disabled.coercion == VariantCoercion(enabled = true, castStringToTimestamp = false))
+    assert(GpuVariantGet.typedTargetIfAvailable(disabled.path, TimestampType, disabled.coercion,
+      Some("UTC")).get.gpuCastSources.isEmpty)
+    // Fields that read strings as TIMESTAMP with the cast enabled and disabled are not combined.
+    assert(new VariantGetCombiner(disabled) != new VariantGetCombiner(plan("UTC")))
   }
 }

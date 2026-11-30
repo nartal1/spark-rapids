@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import math
 import random
 import struct
@@ -2542,3 +2543,298 @@ def test_variant_try_get_decimal_errors_preserved(value, error, combined):
             _combined_variant_get_key: str(combined).lower()}
     assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
     assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), error)
+
+
+# try_variant_get to TIMESTAMP. A value stored as TIMESTAMP is decoded by cuDF, and a string is
+# Spark's TRY cast of a string to a timestamp in the session time zone, which the plugin's GPU
+# cast gives. Booleans, objects and arrays are null. The other stored types keep the CPU bridge:
+# TIMESTAMP_NTZ and DATE, which Spark shifts by the session time zone, numbers, which Spark reads
+# as seconds, and binaries. Strings whose year Python cannot hold, in any process time zone the
+# tests run in, are left to the unit tests.
+_timestamp_strings = [
+    # ISO 8601 with Z, offsets and zone names.
+    '2026-11-29T10:00:00Z', '2026-11-29T10:00:00.123Z', '2026-11-29T10:00:00.000Z',
+    '2026-11-29t10:00:00z', '2026-11-29T10:00Z', '2026-11-29T10:00:00 Z', '2026-11-29T10:00:00ZZ',
+    '2026-11-29T10:00:00+00:00', '2026-11-29T10:00:00-00:00', '2026-11-29T10:00:00+05:30',
+    '2026-11-29T10:00:00-08:00', '2026-11-29T10:00:00+0530', '2026-11-29T10:00:00+05',
+    '2026-11-29T10:00:00+14:00', '2026-11-29T10:00:00-18:00', '2026-11-29T10:00:00+19:00',
+    '2026-11-29T10:00:00UTC', '2026-11-29T10:00:00 UTC', '2026-11-29T10:00:00GMT+01:00',
+    '2026-11-29T10:00:00 America/New_York', '2026-11-29T10:00:00 Asia/Kolkata',
+    '2026-11-29T10:00:00 Nowhere/City', '2026-11-29T10:00:00.5+01:00',
+    # 0 to 9 fractional digits, and more.
+    *['2026-11-29T10:00:00.' + '123456789'[:n] for n in range(10)],
+    '2026-11-29T10:00:00.999999999Z', '2026-11-29T10:00:00.1234567890',
+    # A space for T, and no zone.
+    '2026-11-29 10:00:00', '2026-11-29 10:00:00.5', '2026-11-29 10:00', '2026-11-29 10',
+    '2026-1-2 3:4:5', '2026-11-29  10:00:00', '2026-11-29T10:00:00',
+    # Dates alone, and partial dates.
+    '2026-11-29', '2026-11-29T', '2026-11-29 ', '2026-11', '2026', '2026-1-2', '+2026-11-29',
+    '1582-10-10', '1900-01-01T00:00:00', '9999-12-30T23:59:59.999999Z', '02026-11-29',
+    # Surrounding whitespace and control characters.
+    ' 2026-11-29T10:00:00Z', '2026-11-29T10:00:00Z ', '  2026-11-29T10:00:00Z  ',
+    '\t2026-11-29T10:00:00Z\n', '\r\n2026-11-29 10:00:00\r\n', '\u00a02026-11-29T10:00:00Z',
+    '2026-11-29T10:00:00Z\u3000', '\x0b2026-11-29\x0c', '2026-11-29\x01', ' 2026-11-29 ',
+    '2026-11-29 T10:00:00', '\x1f2026-11-29T10:00:00Z',
+    # Invalid text.
+    '', ' ', 'abc', 'null', '2026-13-01', '2026-02-30T00:00:00', '2026-02-29', '2024-02-29',
+    '2026-11-29T25:00:00', '2026-11-29T24:00:00', '2026-11-29T10:60:00', '2026-12-31T23:59:60Z',
+    '2026/11/29', '29-11-2026', '2026-11-29T10:00:00+25:00', '1e10', '2026-11-29X10:00:00',
+    '2026-11-29T10:00:00.abc', '\uff12\uff10\uff12\uff16-11-29', '2026-11-29T10:00:00-',
+    '--2026', '2026-11-29T10:00:00Z[UTC]',
+    # DST gaps and overlaps in the test time zones.
+    '2026-03-08T02:30:00', '2026-11-01T01:30:00', '2026-03-29T02:30:00', '2026-10-25T02:30:00',
+    # As JSON event producers commonly write them.
+    '2026-11-29T10:00:00.000000Z', '2026-11-29T10:00:00.123456+00:00', '2025-01-01T00:00:00.000Z']
+
+_timestamp_zones = [pytest.param('UTC', id='UTC'),
+                    pytest.param('America/Los_Angeles', id='LA'),
+                    pytest.param('Asia/Kolkata', id='Kolkata')]
+
+
+def _timestamp_conf(combined, tz, extra=None):
+    conf = _coercion_conf(combined, extra)
+    conf['spark.sql.session.timeZone'] = tz
+    return conf
+
+
+def _timestamp_null_sources():
+    return [('boolean', 'true'), ('boolean', 'false'), ('object', "named_struct('a', 1)"),
+            ('array', 'array(1, 2)')]
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('tz', _timestamp_zones)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_timestamp_strings_on_gpu(spark_tmp_path, tz, combined):
+    # Every format, with nulls, a Variant null, a missing path and a SQL-null row, on the GPU.
+    data_path = spark_tmp_path + '/VARIANT_TIMESTAMP_STRINGS_PARQUET'
+    sources = [('string', _sql_string(s)) for s in _timestamp_strings] + _timestamp_null_sources()
+    _with_cpu_variant_session(
+        lambda spark: _write_coercion_variant_parquet(spark, data_path, sources, partitions=2))
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id', 'src', "try_variant_get(v, '$.x', 'timestamp') AS x_ts").orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_timestamp_conf(combined, tz),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('tz', _timestamp_zones)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_timestamp_mixed_stored_types_on_gpu(spark_tmp_path, tz, combined):
+    # One path holds stored timestamps, strings, booleans, objects, arrays and Variant nulls,
+    # mixed in every batch, read with other targets of the same and other paths.
+    data_path = spark_tmp_path + '/VARIANT_TIMESTAMP_MIXED_PARQUET'
+
+    def write(spark):
+        spark.sql("""
+          SELECT id, to_variant_object(named_struct(
+            't', CASE id % 9
+                   WHEN 0 THEN CAST(TIMESTAMP'2026-11-29 10:00:00' + make_interval(0, 0, 0, 0, 0,
+                                    0, id * 37.123457) AS VARIANT)
+                   WHEN 1 THEN CAST(TIMESTAMP'1969-12-31 23:59:59.999999' AS VARIANT)
+                   WHEN 2 THEN CAST(date_format(TIMESTAMP'2026-01-01 00:00:00' +
+                                    make_interval(0, 0, 0, CAST(id AS INT), 0, 0, id * 1.5),
+                                    "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'") AS VARIANT)
+                   WHEN 3 THEN CAST(CAST(DATE'2026-01-01' + CAST(id AS INT) AS STRING) AS VARIANT)
+                   WHEN 4 THEN CAST(concat(' 2026-03-08 0', id % 10, ':30:00 ') AS VARIANT)
+                   WHEN 5 THEN CAST(IF(id % 2 = 0, 'not a time', '') AS VARIANT)
+                   WHEN 6 THEN CAST(id % 4 = 0 AS VARIANT)
+                   WHEN 7 THEN IF(id % 2 = 0, to_variant_object(named_struct('z', id)),
+                                  CAST(array(id) AS VARIANT))
+                   ELSE parse_json('null') END,
+            'n', id,
+            's', CAST(id + 1000 AS STRING)))
+            AS v
+          FROM range(3000)
+          UNION ALL SELECT 3000, CAST(NULL AS VARIANT)
+          UNION ALL SELECT 3001, parse_json('{}')
+        """).repartition(3).write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+
+    def do_it(spark):
+        # A stored TIMESTAMP read as STRING or BIGINT needs the CPU (see
+        # _coercion_bridge_params), so $.t is read only as TIMESTAMP here.
+        exprs = ['id',
+                 "try_variant_get(v, '$.t', 'timestamp') AS t_ts",
+                 "try_variant_get(v, '$.n', 'bigint') AS n_bigint",
+                 "try_variant_get(v, '$.s', 'string') AS s_string",
+                 "try_variant_get(v, '$.s', 'timestamp') AS s_ts",
+                 "try_variant_get(v, '$.missing', 'timestamp') AS m_ts"]
+        if tz == 'UTC':
+            exprs.append("date_trunc('HOUR', try_variant_get(v, '$.t', 'timestamp')) AS t_hour")
+        return spark.read.parquet(data_path).selectExpr(*exprs).orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_timestamp_conf(combined, tz),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
+
+
+# Stored types read as TIMESTAMP that keep the CPU bridge: (SQL expression, session time zone,
+# extra conf).
+_timestamp_bridge_params = [
+    # cuDF decodes a TIMESTAMP_NTZ value as a timestamp, but Spark shifts it by the session time
+    # zone, so it needs the CPU in every zone.
+    pytest.param("TIMESTAMP_NTZ'2024-01-02 03:04:05'", 'UTC', {}, id='timestamp_ntz-UTC'),
+    pytest.param("TIMESTAMP_NTZ'2024-01-02 03:04:05'", 'America/Los_Angeles', {},
+                 id='timestamp_ntz-LA'),
+    pytest.param("DATE'2024-01-02'", 'Asia/Kolkata', {}, id='date'),
+    # Spark reads numbers as seconds since the epoch.
+    pytest.param('CAST(1700000000 AS BIGINT)', 'UTC', {}, id='bigint'),
+    pytest.param('CAST(1.7E9 AS DOUBLE)', 'UTC', {}, id='double'),
+    pytest.param("CAST('1700000000.5' AS DECIMAL(12, 1))", 'UTC', {}, id='decimal'),
+    pytest.param("CAST('ab' AS BINARY)", 'UTC', {}, id='binary'),
+    # The GPU parser rejects a session time zone that is a fixed offset of a part of an hour.
+    pytest.param("'2026-11-29T10:00:00'", '+05:30', {}, id='string-fixed-offset-zone'),
+    # The plugin's string to timestamp cast is disabled.
+    pytest.param("'2026-11-29T10:00:00'", 'UTC',
+                 {'spark.rapids.sql.castStringToTimestamp.enabled': 'false'},
+                 id='string-cast-disabled'),
+]
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('expr,tz,extra_conf', _timestamp_bridge_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_timestamp_uses_cpu_bridge(spark_tmp_path, expr, tz, extra_conf,
+                                                    combined):
+    data_path = spark_tmp_path + '/VARIANT_TIMESTAMP_BRIDGE_PARQUET'
+    sources = [('timestamp', "TIMESTAMP'2024-01-02 03:04:05'"), ('pair', expr),
+               ('string', "'2026-11-29T10:00:00Z'"), ('boolean', 'true')]
+    _with_cpu_variant_session(
+        lambda spark: _write_coercion_variant_parquet(spark, data_path, sources))
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id', "try_variant_get(v, '$.x', 'timestamp') AS x").orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet',
+        conf=_timestamp_conf(combined, tz, extra_conf), require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, True))
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_timestamp_stored_only_in_fixed_offset_zone(spark_tmp_path, combined):
+    # Values stored as TIMESTAMP need no string parse, so they stay on the GPU in a session time
+    # zone the GPU parser rejects.
+    data_path = spark_tmp_path + '/VARIANT_TIMESTAMP_STORED_PARQUET'
+    sources = [('timestamp', "TIMESTAMP'2024-01-02 03:04:05'"),
+               ('timestamp', "TIMESTAMP'1900-01-01 00:00:00.000001'"), ('boolean', 'false'),
+               ('object', "named_struct('a', 1)")]
+    _with_cpu_variant_session(
+        lambda spark: _write_coercion_variant_parquet(spark, data_path, sources))
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id', "try_variant_get(v, '$.x', 'timestamp') AS x").orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet',
+        conf=_timestamp_conf(combined, '+05:30'), require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('value', [
+    # [timestamp in nanoseconds] and [TIME], which Spark 4.0 to 4.2 do not recognize.
+    pytest.param(b'\x03\x01\x00\x09\x48' + b'\x00' * 8, id='timestamp-nanos'),
+    pytest.param(b'\x03\x01\x00\x09\x44' + b'\x00' * 8, id='time'),
+    # [timestamp] and [timestamp_ntz] with part of the payload cut off.
+    pytest.param(b'\x03\x01\x00\x04\x30\x00\x00\x00', id='truncated-timestamp'),
+    pytest.param(b'\x03\x01\x00\x04\x34\x00\x00\x00', id='truncated-timestamp_ntz'),
+])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_timestamp_errors_preserved(value, combined):
+    from pyspark.sql.types import VariantVal
+
+    def do_it(spark):
+        # A string first, so that the batch also has a row the GPU converts.
+        rows = [(VariantVal(b'\x03\x01\x00\x0b\x29' + b'2026-11-29', b'\x01\x00\x00'),),
+                (VariantVal(value, b'\x01\x00\x00'),)]
+        return spark.createDataFrame(rows, 'v variant').selectExpr(
+            "try_variant_get(v, '$[0]', 'timestamp') AS x").collect()
+
+    conf = {'spark.sql.adaptive.enabled': 'false',
+            'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            _combined_variant_get_key: str(combined).lower()}
+    error = 'UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT' if value[4] in (0x48, 0x44) \
+        else 'MALFORMED_VARIANT'
+    assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
+    assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), error)
+
+
+# A CloudEvents-style JSON event: BIGINT, BOOLEAN, STRING and five timestamp fields under $.data,
+# a string array, and top-level strings with a timestamp string.
+def _json_event(i):
+    def ts(day, second):
+        return '2026-%02d-%02dT%02d:%02d:%02d.%03dZ' % (
+            1 + day % 12, 1 + day % 28, second % 24, second % 60, (second * 7) % 60, second % 1000)
+    data = {
+        'itemId': 'item-%06d' % i, 'tags': ['tag-%d' % (i % 7), 'tag-%d' % (i % 5)],
+        'count1': 100 + i, 'createdAt': ts(i, i * 13), 'flag': i % 3 == 0,
+        'kind': 'kind-%d' % (i % 4), 'count2': i * 3, 'count3': i % 17,
+        'state': ['A', 'B', 'C'][i % 3],
+        'orderId': 'order-%08d' % i, 'time1': ts(i + 30, i),
+        'time2': ts(i + 31, i + 1), 'time3': ts(i + 1, i + 2),
+        'time4': ts(i, i + 3), 'group': 'group-%d' % (i % 3)}
+    if i % 11 == 0:
+        data['createdAt'] = '2026-11-29 10:00:00'
+    if i % 13 == 0:
+        data['time1'] = None
+    if i % 17 == 0:
+        del data['time2']
+    return json.dumps({
+        'data': data, 'datacontenttype': 'application/json', 'id': 'evt-%08d' % i,
+        'source': 'urn:example', 'specversion': '1.0', 'subject': 'order-%08d' % i,
+        'time': ts(i, i * 29), 'type': 'example.updated'})
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('tz', [pytest.param('UTC', id='UTC'),
+                                pytest.param('America/Los_Angeles', id='LA')])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_json_event_on_gpu(spark_tmp_path, tz, combined):
+    data_path = spark_tmp_path + '/VARIANT_JSON_EVENT_PARQUET'
+
+    def write(spark):
+        rows = [(i, _json_event(i)) for i in range(500)]
+        spark.createDataFrame(rows, 'id long, json string') \
+            .selectExpr('id', 'parse_json(json) AS v').repartition(2) \
+            .write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+    typed = {'count1': 'bigint', 'count2': 'bigint', 'count3': 'bigint', 'flag': 'boolean',
+             'createdAt': 'timestamp', 'time1': 'timestamp', 'time2': 'timestamp',
+             'time3': 'timestamp', 'time4': 'timestamp', 'itemId': 'string', 'kind': 'string',
+             'state': 'string', 'orderId': 'string', 'group': 'string'}
+
+    def do_it(spark):
+        exprs = ['id'] + [f"try_variant_get(v, '$.data.{k}', '{t}') AS {k}"
+                          for k, t in typed.items()]
+        exprs += [f"try_variant_get(v, '$.{k}', 'string') AS top_{k}"
+                  for k in ['datacontenttype', 'id', 'source', 'specversion', 'subject', 'type']]
+        exprs.append("try_variant_get(v, '$.time', 'timestamp') AS time")
+        if tz == 'UTC':
+            exprs.append("date_trunc('HOUR', try_variant_get(v, '$.time', 'timestamp')) AS hour")
+        return spark.read.parquet(data_path).selectExpr(*exprs).orderBy('id')
+
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet', conf=_timestamp_conf(combined, tz),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, False))
