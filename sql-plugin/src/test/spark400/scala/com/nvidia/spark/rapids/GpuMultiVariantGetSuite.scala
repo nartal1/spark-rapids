@@ -1060,60 +1060,108 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
 
   test("with coercion, fields of other stored types stay on the GPU unless they need Java") {
     val coerce = VariantCoercion.On
-    // $.h holds an int and the strings "oops" and "12"; $.b ints read as STRING; $.y booleans
-    // read as INT; $.s strings read as BIGINT; $.n decimals read as DOUBLE; $.a objects read as
-    // INT. $.x doubles read as STRING need Java's text, $.a objects read as STRING their JSON
-    // and $.h strings read as DOUBLE Java's parse, which only the CPU gives.
+    // $.h holds an int and the strings "oops" and "12"; $.b ints read as STRING; $.x doubles
+    // read as STRING; $.y booleans read as INT; $.s strings read as BIGINT; $.n decimals read as
+    // DOUBLE; $.a objects read as INT. $.a objects read as STRING need their JSON and $.h
+    // strings read as DOUBLE Java's parse, which only the CPU gives. $.x doubles read as STRING
+    // use the GPU cast of a double to a string unless spark.rapids.sql.castFloatToString.enabled
+    // is false; 1.5 and -0.25 print as Spark prints them.
     val fs = Seq(Field("$.h", IntegerType), Field("$.b", StringType), Field("$.x", StringType),
       Field("$.y", IntegerType), Field("$.a", StringType), Field("$.s", LongType),
       Field("$.n", DoubleType), Field("$.a", IntegerType), Field("$.h", DoubleType))
-    Seq(1, 16).foreach { maxPaths =>
-      withClue(s"maxPathsPerCall=$maxPaths") {
-        val calls = mutable.ArrayBuffer[Seq[Int]]()
-        val values = withResource(variantColumn(rows)) { variant =>
-          withResource(GpuVariantMultiExtraction.evaluate(variant,
-              fs.map(f => (f.path, f.dataType)), maxPaths, DefaultExtraBytes,
-              coercion = coerce) { slots =>
-            calls += slots
-            val children = slots.map { i =>
-              withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
-                ColumnVector.fromScalar(s, rows.length)
+    Seq(coerce -> Seq(4, 8), coerce.copy(castFloatToString = false) -> Seq(2, 4, 8)).foreach {
+      case (coercion, cpuFields) =>
+        Seq(1, 16).foreach { maxPaths =>
+          withClue(s"$coercion maxPathsPerCall=$maxPaths") {
+            val calls = mutable.ArrayBuffer[Seq[Int]]()
+            val values = withResource(variantColumn(rows)) { variant =>
+              withResource(GpuVariantMultiExtraction.evaluate(variant,
+                  fs.map(f => (f.path, f.dataType)), maxPaths, DefaultExtraBytes,
+                  coercion = coercion) { slots =>
+                calls += slots
+                val children = slots.map { i =>
+                  withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
+                    ColumnVector.fromScalar(s, rows.length)
+                  }
+                }
+                withResource(children)(c => ColumnVector.makeStruct(rows.length, c: _*))
+              }) { result =>
+                fs.indices.map { i =>
+                  withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
+                }
               }
             }
-            withResource(children)(c => ColumnVector.makeStruct(rows.length, c: _*))
-          }) { result =>
-            fs.indices.map { i =>
-              withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
+            // Only those go to the CPU, without the fields beside them.
+            assert(calls.toSeq == Seq(cpuFields))
+            fs.indices.filterNot(cpuFields.contains).foreach { i =>
+              withClue(fs(i))(assert(values(i) == sparkValues(rows, fs(i))))
+            }
+            assert(values.head == Seq(3, null, null, null, null, 12))
+          }
+        }
+        // The expressions give Spark's results, combined and single, including the CPU fields.
+        withBatch(rows) { batch =>
+          val expression =
+            GpuMultiVariantGet(inputRef, fs.map(_.spec))(16, DefaultExtraBytes, coercion)
+          withResource(expression.columnarEval(batch)) { result =>
+            fs.zipWithIndex.foreach { case (field, i) =>
+              withClue(s"$coercion $field") {
+                val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
+                  hostValues(child, field.dataType)
+                }
+                val single = withResource(GpuVariantGet(inputRef, field.path, field.dataType,
+                    field.cpu, coercion).columnarEval(batch)) { col =>
+                  hostValues(col.getBase, field.dataType)
+                }
+                assert(combined == sparkValues(rows, field))
+                assert(single == combined)
+              }
             }
           }
         }
-        // Only those three go to the CPU, without the fields beside them.
-        assert(calls.toSeq == Seq(Seq(2, 4, 8)))
-        fs.indices.filterNot(Seq(2, 4, 8).contains).foreach { i =>
-          withClue(fs(i))(assert(values(i) == sparkValues(rows, fs(i))))
-        }
-        assert(values.head == Seq(3, null, null, null, null, 12))
-      }
     }
-    // The expressions give Spark's results, combined and single, including the CPU field.
-    withBatch(rows) { batch =>
-      val expression = GpuMultiVariantGet(inputRef, fs.map(_.spec))(16, DefaultExtraBytes, coerce)
-      withResource(expression.columnarEval(batch)) { result =>
-        fs.zipWithIndex.foreach { case (field, i) =>
-          withClue(field) {
-            val combined = withResource(result.getBase.getChildColumnView(i)) { child =>
-              hostValues(child, field.dataType)
-            }
-            val single = withResource(GpuVariantGet(inputRef, field.path, field.dataType,
-                field.cpu, coerce).columnarEval(batch)) { col =>
-              hostValues(col.getBase, field.dataType)
-            }
-            assert(combined == sparkValues(rows, field))
-            assert(single == combined)
+  }
+
+  test("doubles and floats read as STRING stay on the GPU, combined, unless one is malformed") {
+    def flt(f: Float): Array[Byte] =
+      Array[Byte](56) ++ ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putFloat(f).array
+    // $.x drifts between doubles, floats, an integer, a string, a Variant null and missing rows;
+    // $.p is a double; $.y a float, once with its payload cut off at the end of the value, which
+    // Spark reads and rejects.
+    val drift = Seq(
+      Some(obj("x" -> dbl(0.1), "p" -> dbl(1e7), "y" -> flt(2.5f))),
+      Some(obj("x" -> flt(0.1f), "p" -> dbl(-1e-3), "y" -> flt(1e10f))),
+      Some(obj("x" -> int8(7), "p" -> dbl(Double.NaN), "y" -> Array[Byte](56, 0, 0))),
+      Some(obj("x" -> str("s"), "p" -> dbl(Double.NegativeInfinity))),
+      Some(obj("x" -> variantNull, "p" -> dbl(-0.0))), None, Some(obj()))
+    val fs = Seq(Field("$.x", StringType), Field("$.p", StringType), Field("$.x", LongType),
+      Field("$.y", StringType))
+    val calls = mutable.ArrayBuffer[Seq[Int]]()
+    val values = withResource(variantColumn(drift)) { variant =>
+      withResource(GpuVariantMultiExtraction.evaluate(variant, fs.map(f => (f.path, f.dataType)),
+          16, DefaultExtraBytes, coercion = VariantCoercion.On) { slots =>
+        calls += slots
+        val children = slots.map { i =>
+          withResource(GpuScalar.from(null, fs(i).dataType)) { s =>
+            ColumnVector.fromScalar(s, drift.length)
           }
         }
+        withResource(children)(c => ColumnVector.makeStruct(drift.length, c: _*))
+      }) { result =>
+        fs.indices.map { i =>
+          withResource(result.getChildColumnView(i))(hostValues(_, fs(i).dataType))
+        }
       }
     }
+    // Only the malformed float needs the CPU, which raises Spark's error for it.
+    assert(calls.toSeq == Seq(Seq(3)))
+    assert(values(0) == Seq("0.1", "0.1", "7", "s", null, null, null))
+    assert(values(0) == sparkValues(drift, fs(0)))
+    assert(values(1) == Seq("1.0E7", "-0.001", "NaN", "-Infinity", "-0.0", null, null))
+    assert(values(1) == sparkValues(drift, fs(1)))
+    assert(values(2) == sparkValues(drift, fs(2)))
+    val error = intercept[Exception](sparkValues(drift, fs(3)))
+    assert(error.getMessage.contains("MALFORMED_VARIANT"))
   }
 
   test("extractions that convert other stored types differently are not combined") {
@@ -1122,6 +1170,9 @@ class GpuMultiVariantGetSuite extends AnyFunSuite with BeforeAndAfterAll {
     def get(c: VariantCoercion) = GpuVariantGet(inputRef, field.path, field.dataType, field.cpu, c)
     assert(new VariantGetCombiner(get(coerce)) == new VariantGetCombiner(get(coerce)))
     assert(new VariantGetCombiner(get(coerce)) != new VariantGetCombiner(get(VariantCoercion.Off)))
+    // Nor are extractions planned with spark.rapids.sql.castFloatToString.enabled on and off.
+    assert(new VariantGetCombiner(get(coerce)) !=
+      new VariantGetCombiner(get(coerce.copy(castFloatToString = false))))
     // The combined expression takes the coercion of its members.
     val combiner = new VariantGetCombiner(get(coerce))
     val replaced = combiner.getReplacementExpression(get(coerce)).get

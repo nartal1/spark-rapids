@@ -1176,6 +1176,8 @@ class GpuVariantGetSuite extends AnyFunSuite {
   // Spark's TRY cast of values stored as another type, on the GPU.
 
   private val coerceAll = VariantCoercion.On
+  // spark.rapids.sql.castFloatToString.enabled=false when the plan was made.
+  private val noFloatToString = VariantCoercion.On.copy(castFloatToString = false)
 
   private def littleEndian(n: Long, width: Int): Array[Byte] =
     Array.tabulate(width)(i => (n >> (8 * i)).toByte)
@@ -1227,6 +1229,20 @@ class GpuVariantGetSuite extends AnyFunSuite {
   private val coercionTargets = Seq(BooleanType, ByteType, ShortType, IntegerType, LongType,
     FloatType, DoubleType, StringType)
 
+  private def isFloatLeaf(row: Array[Byte]): Boolean = isLeaf(row, 28, 56)
+
+  /**
+   * Whether two texts of a double, or of a float when `float`, read back as the same value: the
+   * GPU prints the shortest digits that do, where Java 17 sometimes prints more.
+   */
+  private def sameFloatValue(gpu: Any, spark: Any, float: Boolean): Boolean = (gpu, spark) match {
+    case (g: String, s: String) if float =>
+      java.lang.Float.floatToIntBits(g.toFloat) == java.lang.Float.floatToIntBits(s.toFloat)
+    case (g: String, s: String) =>
+      java.lang.Double.doubleToLongBits(g.toDouble) == java.lang.Double.doubleToLongBits(s.toDouble)
+    case _ => false
+  }
+
   /** A value of Spark or of the GPU in one comparable form: floats by their bits. */
   private def comparable(value: Any): Any = value match {
     case null => null
@@ -1265,7 +1281,8 @@ class GpuVariantGetSuite extends AnyFunSuite {
       name => Class.forName(name, false, getClass.getClassLoader)))
     assert(GpuVariantGet.isVariantTryCastCudfAvailable)
     assert(Seq(GpuVariantCoercion.ObjectType, GpuVariantCoercion.ArrayType,
-      GpuVariantCoercion.StringSource, GpuVariantCoercion.UuidSource) == Seq(0, 1, 5, 13))
+      GpuVariantCoercion.StringSource, GpuVariantCoercion.DoubleSource,
+      GpuVariantCoercion.FloatSource, GpuVariantCoercion.UuidSource) == Seq(0, 1, 5, 6, 11, 13))
   }
 
   test("targets ask for the TRY cast and the GPU cast of strings where it is Spark's") {
@@ -1286,9 +1303,18 @@ class GpuVariantGetSuite extends AnyFunSuite {
     Seq(BooleanType, ByteType, ShortType, IntegerType, LongType).foreach { dt =>
       assert(coercionTarget(dt).gpuCastSources == Set(StringSource))
     }
-    // Strings to DOUBLE and FLOAT, and DOUBLE and FLOAT to STRING, are not Spark's on the GPU.
-    Seq(FloatType, DoubleType, StringType).foreach { dt =>
+    // Strings to DOUBLE and FLOAT are not Spark's on the GPU.
+    Seq(FloatType, DoubleType).foreach { dt =>
       assert(coercionTarget(dt).gpuCastSources.isEmpty)
+    }
+    // DOUBLE and FLOAT to STRING use the GPU cast of a floating-point value to a string, unless
+    // spark.rapids.sql.castFloatToString.enabled was false when the plan was made.
+    import GpuVariantCoercion.{DoubleSource, FloatSource}
+    assert(coercionTarget(StringType).gpuCastSources == Set(DoubleSource, FloatSource))
+    assert(coercionTarget(StringType, noFloatToString).gpuCastSources.isEmpty)
+    Seq(BooleanType, LongType, DoubleType).foreach { dt =>
+      assert(coercionTarget(dt, noFloatToString).gpuCastSources ==
+        coercionTarget(dt).gpuCastSources)
     }
     intercept[IllegalArgumentException] {
       GpuVariantExtraction.TypedTarget("$.id", DType.INT32, false, false, Set(StringSource))
@@ -1304,22 +1330,44 @@ class GpuVariantGetSuite extends AnyFunSuite {
     withVariant(rows) { variant =>
       coercionTargets.foreach { dt =>
         withClue(dt) {
-          // Objects and arrays read as STRING are JSON, which only the CPU writes, doubles and
-          // floats read as STRING need Java's text, and strings read as DOUBLE or FLOAT Java's
-          // parse.
+          // Objects and arrays read as STRING are JSON, which only the CPU writes, and strings
+          // read as DOUBLE or FLOAT need Java's parse. Doubles and floats read as STRING use the
+          // GPU cast, whose digits read back as Spark's (see below).
           val (gpuRows, cpuRows) = dt match {
-            case StringType => rows.partition(r => !isLeaf(r, 2, 3, 28, 56))
+            case StringType => rows.partition(r => !isLeaf(r, 2, 3))
             case FloatType | DoubleType => rows.partition(r => !isShortString(r))
             case _ => (rows, Seq.empty)
           }
           withVariant(gpuRows) { gpuVariant =>
             val gpu = typedOrFallback(gpuVariant, coercionTarget(dt))
             assert(gpu.isDefined, "fell back to the CPU")
-            assert(gpu.get.map(comparable) == sparkRows(gpuRows, dt))
+            val spark = sparkRows(gpuRows, dt)
+            gpuRows.indices.foreach { i =>
+              val g = comparable(gpu.get(i))
+              withClue(s"row $i: GPU $g, Spark ${spark(i)}") {
+                if (dt == StringType && isFloatLeaf(gpuRows(i))) {
+                  assert(g == spark(i) || sameFloatValue(g, spark(i), isLeaf(gpuRows(i), 56)))
+                } else {
+                  assert(g == spark(i))
+                }
+              }
+            }
           }
           cpuRows.foreach { row =>
             withVariant(gpuRows :+ row) { mixed =>
               assert(typedOrFallback(mixed, coercionTarget(dt)).isEmpty)
+            }
+          }
+          // With spark.rapids.sql.castFloatToString.enabled=false, a double or float read as
+          // STRING needs the CPU.
+          if (dt == StringType) {
+            gpuRows.filter(isFloatLeaf).foreach { row =>
+              withVariant(gpuRows.filterNot(isFloatLeaf) :+ row) { mixed =>
+                assert(typedOrFallback(mixed, coercionTarget(dt, noFloatToString)).isEmpty)
+              }
+            }
+            withVariant(gpuRows.filterNot(isFloatLeaf)) { others =>
+              assert(typedOrFallback(others, coercionTarget(dt, noFloatToString)).isDefined)
             }
           }
           // Without coercion, the same batch falls back as before.
@@ -1348,11 +1396,24 @@ class GpuVariantGetSuite extends AnyFunSuite {
     assert(coverage(ints ++ Seq(leafUuid, Array[Byte](2, 0, 0), Array[Byte](3, 0, 0))
       .map(idField), IntegerType).contains(Seq.empty))
     // Integers, booleans and decimals read as STRING are converted by cuDF; doubles and floats
+    // by the GPU cast, unless spark.rapids.sql.castFloatToString.enabled is false, when they
     // need the CPU, as do strings read as DOUBLE.
+    import GpuVariantCoercion.{DoubleSource, FloatSource}
+    def coverageOf(rows: Seq[Array[Byte]], target: GpuVariantExtraction.TypedTarget) =
+      withVariant(rows) { variant =>
+        GpuVariantExtraction.withTypedExtraction(variant, target,
+          GpuVariantGet.UnrecognizedPrimitiveTypeMask)(GpuVariantGet.typedCoverage)
+      }
     val numbers = Seq(leafInt(1, 1), Array[Byte](4), leafDecimal4(5, 1)).map(idField)
     assert(coverage(numbers, StringType).contains(Seq.empty))
-    assert(coverage(numbers :+ idField(leafDouble(1.5)), StringType).isEmpty)
-    assert(coverage(numbers :+ idField(leafFloat(0.5f)), StringType).isEmpty)
+    assert(coverage(numbers :+ idField(leafDouble(1.5)), StringType).contains(Seq(DoubleSource)))
+    assert(coverage(numbers :+ idField(leafFloat(0.5f)), StringType).contains(Seq(FloatSource)))
+    assert(coverage(numbers ++ Seq(leafFloat(0.5f), leafDouble(1.5)).map(idField), StringType)
+      .contains(Seq(DoubleSource, FloatSource)))
+    val noFloatText = coercionTarget(StringType, noFloatToString)
+    assert(coverageOf(numbers, noFloatText).contains(Seq.empty))
+    assert(coverageOf(numbers :+ idField(leafDouble(1.5)), noFloatText).isEmpty)
+    assert(coverageOf(numbers :+ idField(leafFloat(0.5f)), noFloatText).isEmpty)
     assert(coverage(drifted, DoubleType).isEmpty)
     assert(coverage(ints :+ idField(leafDecimal4(5, 1)), DoubleType).contains(Seq.empty))
     Seq(LongType, IntegerType, ShortType, BooleanType).foreach { dt =>
@@ -1365,8 +1426,8 @@ class GpuVariantGetSuite extends AnyFunSuite {
       assert(typedOrFallback(variant, coercionTarget(LongType)).get.takeRight(5) ==
         Seq(10L, 11L, 12L, null, null))
     }
-    // The GPU casts that keep strings read as DOUBLE or FLOAT, and DOUBLE or FLOAT read as
-    // STRING, on the CPU: Spark's Java 17 text and correctly rounded parse.
+    // Spark's Java 17 text of doubles and floats, which the GPU cast does not always print, and
+    // the correctly rounded parse that keeps strings read as DOUBLE or FLOAT on the CPU.
     def sparkString(leaf: Array[Byte]) = sparkRows(Seq(idField(leaf)), StringType).head
     assert(sparkString(leafDouble(1.2345678901234566e17)) == "1.23456789012345664E17")
     assert(sparkString(leafDouble(Double.MinPositiveValue)) == "4.9E-324")
@@ -1436,6 +1497,143 @@ class GpuVariantGetSuite extends AnyFunSuite {
           }
         }
       }
+    }
+  }
+
+  // Doubles and floats read as STRING, with the GPU cast of a floating-point value to a string.
+
+  private def doubleBits(hex: String): Double =
+    java.lang.Double.longBitsToDouble(java.lang.Long.parseUnsignedLong(hex, 16))
+  private def floatBits(hex: String): Float =
+    java.lang.Float.intBitsToFloat(java.lang.Integer.parseUnsignedInt(hex, 16))
+  private def doubleNeighbours(d: Double): Seq[Double] = {
+    val bits = java.lang.Double.doubleToRawLongBits(d)
+    Seq(-1L, 0L, 1L).map(k => java.lang.Double.longBitsToDouble(bits + k))
+  }
+  private def floatNeighbours(f: Float): Seq[Float] = {
+    val bits = java.lang.Float.floatToRawIntBits(f)
+    Seq(-1, 0, 1).map(k => java.lang.Float.intBitsToFloat(bits + k))
+  }
+
+  // Values whose Java 17 digits are not the shortest that read back as the value.
+  private val java17NonShortestDoubles = Seq("437b69b4ba630f34", "437b69b4ba630f33",
+    "437b69b4ba630f36", "437b69b4ba630f32", "44b52d02c7e14af6", "447c7e83209e90b2",
+    "4376345785d8a001", "4376345785d89fff", "43abc16d674ec801", "43abc16d674ec7fe",
+    "43a0e30c2d480caf", "43602cf0b0cc567d", "43dca5f7c49d14ac", "5100000000000000",
+    "437d5487d0fd1107", "0e80000000000000", "43674d77a0000000", "0000000000000012")
+    .map(doubleBits)
+  private val java17NonShortestFloats = Seq("4ceb79a3", "4ceb79a2", "4ceb79a0", "501502fc",
+    "501502f6", "5c435e36", "5e189c56", "58b12bde", "00000004", "00000007", "00000200",
+    "00800000").map(floatBits)
+
+  private val floatTextDoubles: Seq[Double] = {
+    val specials = Seq(0.0, -0.0, Double.NaN, Double.PositiveInfinity, Double.NegativeInfinity,
+      Double.MinPositiveValue, -Double.MinPositiveValue, java.lang.Double.MIN_NORMAL,
+      Double.MaxValue, Double.MinValue, doubleBits("000fffffffffffff"), 0.1, 1.5, -2.5,
+      0.30000000000000004, 1e21, 1e-5, 123456.789)
+    // Plain notation for 1e-3 <= |v| < 1e7, else computerized scientific notation.
+    val boundaries = Seq(1e-3, 1e7, 1e-4, 1e8, 1e-2, 1e6).flatMap(doubleNeighbours)
+      .flatMap(d => Seq(d, -d))
+    val rng = new scala.util.Random(20261130)
+    val random = Seq.fill(400)(java.lang.Double.longBitsToDouble(rng.nextLong())) ++
+      Seq.fill(200)((rng.nextInt(2000001) - 1000000) / 1000.0)
+    specials ++ boundaries ++ java17NonShortestDoubles ++ random
+  }
+
+  private val floatTextFloats: Seq[Float] = {
+    val specials = Seq(0.0f, -0.0f, Float.NaN, Float.PositiveInfinity, Float.NegativeInfinity,
+      Float.MinPositiveValue, -Float.MinPositiveValue, java.lang.Float.MIN_NORMAL, Float.MaxValue,
+      floatBits("007fffff"), 0.1f, 1.5f, -2.5f, 3.4028235e38f, 1.6777216e7f)
+    val boundaries = Seq(1e-3f, 1e7f, 1e-4f, 1e8f).flatMap(floatNeighbours)
+      .flatMap(f => Seq(f, -f))
+    val rng = new scala.util.Random(20261201)
+    val random = Seq.fill(400)(java.lang.Float.intBitsToFloat(rng.nextInt())) ++
+      Seq.fill(200)((rng.nextInt(200001) - 100000) / 100.0f)
+    specials ++ boundaries ++ java17NonShortestFloats ++ random
+  }
+
+  test("doubles and floats read as STRING give Spark's text, or the shortest that reads back") {
+    val rows = (floatTextDoubles.map(leafDouble) ++ floatTextFloats.map(leafFloat) ++
+      Seq(leafInt(7, 1), leafString("s"), Array[Byte](4), leafDecimal4(125, 2), leafUuid))
+      .map(idField) ++ Seq(emptyObject, variantNull)
+    withVariant(rows) { variant =>
+      val gpu = typedOrFallback(variant, coercionTarget(StringType))
+      assert(gpu.isDefined, "fell back to the CPU")
+      val spark = sparkRows(rows, StringType)
+      var differ = 0
+      rows.indices.foreach { i =>
+        withClue(s"row $i: GPU ${gpu.get(i)}, Spark ${spark(i)}") {
+          if (gpu.get(i) != spark(i)) {
+            differ += 1
+            // Only where Java 17 does not print the shortest digits: both read back the same.
+            assert(isFloatLeaf(rows(i)))
+            assert(sameFloatValue(gpu.get(i), spark(i), isLeaf(rows(i), 56)))
+          }
+        }
+      }
+      // The values Java 17 prints with more digits than the shortest differ.
+      assert(differ > 0)
+      // The other stored types are exact, and so are these doubles and floats.
+      Seq(0.1, 1.5, -0.0, 1e7, 9999999.0, 1e-3, 9.999999999999998e-4, 1e21, Double.NaN,
+          Double.NegativeInfinity).foreach { d =>
+        val text = sparkRows(Seq(idField(leafDouble(d))), StringType).head
+        withVariant(Seq(idField(leafDouble(d)))) { one =>
+          assert(typedOrFallback(one, coercionTarget(StringType)).get == Seq(text))
+        }
+      }
+    }
+    // Java 17 prints more digits for these than the GPU, which prints the shortest.
+    def gpuText(leaf: Array[Byte]): String = withVariant(Seq(idField(leaf))) { one =>
+      typedOrFallback(one, coercionTarget(StringType)).get.head.asInstanceOf[String]
+    }
+    Seq(leafDouble(1.2345678901234566e17) -> "1.23456789012345664E17",
+        leafFloat(123456792f) -> "1.23456792E8",
+        leafDouble(Double.MinPositiveValue) -> "4.9E-324").foreach { case (leaf, java17) =>
+      assert(sparkRows(Seq(idField(leaf)), StringType).head == java17)
+      val text = gpuText(leaf)
+      assert(text != java17 && text.length <= java17.length)
+      assert(sameFloatValue(text, java17, isLeaf(idField(leaf), 56)))
+    }
+    // As docs/compatibility.md shows them.
+    assert(gpuText(leafDouble(1.2345678901234566e17)) == "1.2345678901234566E17")
+    assert(gpuText(leafDouble(Double.MinPositiveValue)) == "5.0E-324")
+  }
+
+  test("malformed doubles, floats and strings that the GPU cast reads raise Spark's error") {
+    val good = Seq(idField(leafDouble(2.5)), idField(leafFloat(1.5f)), idField(leafString("9")))
+    // A double, a float and a long string with part of the payload cut off. Spark reads the
+    // value before it casts it, so it raises MALFORMED_VARIANT even in try_variant_get.
+    val truncated = Seq(StringType -> idField(leafDouble(1.5).take(5)),
+      StringType -> idField(leafFloat(1.5f).take(3)),
+      LongType -> idField(Array[Byte](64) ++ littleEndian(10, 4) ++ "12".getBytes("UTF-8")))
+    truncated.foreach { case (dt, row) =>
+      withClue(s"$dt ${row.toSeq}") {
+        assert(sparkResult(row, encodedMetadata, "$.id", dt) == Left("MALFORMED_VARIANT"))
+        withVariant(good :+ row) { variant =>
+          assert(typedOrFallback(variant, coercionTarget(dt)).isEmpty)
+        }
+        withVariant(good) { variant =>
+          assert(typedOrFallback(variant, coercionTarget(dt)).isDefined)
+        }
+      }
+    }
+  }
+
+  test("doColumnar converts doubles and floats to STRING without the CPU when enabled") {
+    val rows = Seq(idField(leafDouble(2.5)), idField(leafFloat(0.1f)), idField(leafInt(7, 1)),
+      idField(leafDouble(1e7)), emptyObject, variantNull)
+    val expected = Seq("2.5", "0.1", "7", "1.0E7", null, null)
+    assert(sparkRows(rows, StringType) == expected)
+    withVariant(rows) { variant =>
+      withResource(new GpuColumnVector(VariantType, variant.copyToColumnVector())) { input =>
+        // A null CPU fallback fails if the bridge is entered.
+        val expression = GpuVariantGet(Literal(0), "$.id", StringType, null, coerceAll)
+        withResource(expression.doColumnar(input)) { result =>
+          withResource(result.copyToHost())(host => assert(hostRows(host) == expected))
+        }
+      }
+      // With spark.rapids.sql.castFloatToString.enabled=false the batch needs the CPU.
+      assert(typedOrFallback(variant, coercionTarget(StringType, noFloatToString)).isEmpty)
     }
   }
 

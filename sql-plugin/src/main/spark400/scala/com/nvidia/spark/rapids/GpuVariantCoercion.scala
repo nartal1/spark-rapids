@@ -30,8 +30,11 @@ import org.apache.spark.sql.types.{BooleanType, ByteType, DataType, DoubleType, 
 /**
  * Whether `try_variant_get` converts on the GPU a value stored as another type than its target.
  * `Off` sends every batch with such a value to the CPU, as before the conversion existed.
+ * `castFloatToString` is `spark.rapids.sql.castFloatToString.enabled` when the plan was made:
+ * when false, doubles and floats read as STRING are converted on the CPU, as the plugin's own
+ * cast of a floating-point value to a string is then disabled.
  */
-case class VariantCoercion(enabled: Boolean)
+case class VariantCoercion(enabled: Boolean, castFloatToString: Boolean = true)
 
 object VariantCoercion {
   val Off: VariantCoercion = VariantCoercion(enabled = false)
@@ -48,15 +51,20 @@ object VariantCoercion {
  * numeric and boolean pairs, and booleans, integers, decimals and UUIDs to STRING, itself; for a
  * decimal target (with its Spark precision) that is decimals, integers and booleans. It leaves
  * the other rows TYPE_MISMATCH with their stored type. This object decides from the stored
- * types which of those the GPU can still finish: some always give null, and strings the plugin
- * converts with its own cast. Any other mismatched row, and every MALFORMED_VARIANT or
- * UNKNOWN_TYPE row, needs the CPU.
+ * types which of those the GPU can still finish: some always give null, and strings, and
+ * doubles and floats read as STRING, the plugin converts with its own cast. Any other
+ * mismatched row, and every MALFORMED_VARIANT or UNKNOWN_TYPE row, needs the CPU.
+ *
+ * DOUBLE and FLOAT to STRING use the plugin's cast of a floating-point value to a string, as
+ * `CAST(double AS STRING)` does, so they follow its config,
+ * `spark.rapids.sql.castFloatToString.enabled`, and its incompatibility: the GPU prints the
+ * shortest digits that read back as the value (ryu), while Java 17's `Double.toString` and
+ * `Float.toString`, which Spark uses, print more digits for some values
+ * (1.23456789012345664E17, where the GPU prints 1.2345678901234566E17, and 1.23456792E8), and
+ * the GPU prints 5.0E-324 for Java's 4.9E-324. The text always reads back as the same value.
+ * With the config disabled these rows stay on the CPU.
  *
  * These GPU casts are not Spark's, so those pairs stay on the CPU:
- * - DOUBLE and FLOAT to STRING: the GPU prints the shortest digits that read back as the value,
- *   while Java 17's `Double.toString` and `Float.toString`, which Spark uses, print more digits
- *   for some values (1.23456789012345664E17, 1.23456792E8), and the GPU prints 5.0E-324 for
- *   Java's 4.9E-324.
  * - STRING to DOUBLE and FLOAT: the GPU parse is not always correctly rounded
  *   (1.7976931348623157E307 comes out one unit in the last place off, and
  *   1.7976931348623158E308 infinite where Java rounds to `Double.MaxValue`), a FLOAT is the
@@ -78,9 +86,12 @@ private[rapids] object GpuVariantCoercion {
   val ObjectType: Int = VariantLogicalType.OBJECT.getNativeId
   val ArrayType: Int = VariantLogicalType.ARRAY.getNativeId
   val StringSource: Int = VariantLogicalType.STRING.getNativeId
+  val DoubleSource: Int = VariantLogicalType.DOUBLE_VALUE.getNativeId
+  val FloatSource: Int = VariantLogicalType.FLOAT_VALUE.getNativeId
   val UuidSource: Int = VariantLogicalType.UUID.getNativeId
 
   private val TypeMismatch = VariantOperationStatus.TYPE_MISMATCH.getNativeId
+  private val Malformed = VariantOperationStatus.MALFORMED_VARIANT.getNativeId
 
   /**
    * The stored types whose mismatched rows Spark returns as null for a `target` other than
@@ -100,12 +111,16 @@ private[rapids] object GpuVariantCoercion {
    * converts every other numeric and boolean pair itself, except a decimal it cannot round
    * provably as Java does to FLOAT or DOUBLE; the GPU cast from a decimal is not Java's
    * `BigDecimal.doubleValue` either, so those rows stay on the CPU. A decimal target has none:
-   * the GPU casts from STRING, DOUBLE and FLOAT are not Spark's (see above).
+   * the GPU casts from STRING, DOUBLE and FLOAT are not Spark's (see above). A STRING target
+   * converts a DOUBLE and a FLOAT when `castFloatToString` allows the plugin's cast of a
+   * floating-point value to a string (see above).
    */
-  def gpuCastSources(target: DataType): Set[Int] = target match {
-    case BooleanType | ByteType | ShortType | IntegerType | LongType => Set(StringSource)
-    case _ => Set.empty
-  }
+  def gpuCastSources(target: DataType, castFloatToString: Boolean = false): Set[Int] =
+    target match {
+      case BooleanType | ByteType | ShortType | IntegerType | LongType => Set(StringSource)
+      case StringType if castFloatToString => Set(DoubleSource, FloatSource)
+      case _ => Set.empty
+    }
 
   /**
    * The stored types of `extraction`'s mismatched rows that need the GPU cast, when the GPU can
@@ -143,6 +158,8 @@ private[rapids] object GpuVariantCoercion {
   /** How a stored type is decoded unconverted, and its Spark type. */
   private def storedType(source: Int): (DType, DataType) = source match {
     case StringSource => (DType.STRING, StringType)
+    case DoubleSource => (DType.FLOAT64, DoubleType)
+    case FloatSource => (DType.FLOAT32, FloatType)
     case other => throw new IllegalArgumentException(s"no GPU cast from Variant type $other")
   }
 
@@ -155,8 +172,12 @@ private[rapids] object GpuVariantCoercion {
    *   both trim the same whitespace and return null, or fail, for anything else. So a string
    *   with a `.` is null and every other row is the non-ANSI result.
    * - STRING to BOOLEAN: ANSI fails exactly where the non-ANSI cast is null.
+   * - DOUBLE and FLOAT to STRING: no mode fails or gives null; this is the GPU cast of
+   *   `CAST(double AS STRING)`, with its digits (see the object's notes).
    */
   def tryCast(input: ColumnView, from: DataType, to: DataType): ColumnVector = (from, to) match {
+    case (DoubleType | FloatType, StringType) =>
+      GpuCast.doCast(input, from, to)
     case (StringType, ByteType | ShortType | IntegerType | LongType) =>
       withResource(GpuCast.doCast(input, from, to)) { legacy =>
         val hasPoint = withResource(Scalar.fromString("."))(input.stringContains)
@@ -175,23 +196,31 @@ private[rapids] object GpuVariantCoercion {
   /**
    * `extraction`'s value with the mismatched rows of each of `sources` converted: each stored type
    * is decoded unconverted with one more fused call, cast with `tryCast`, and taken where the row's
-   * stored type is that one. Returns an owning column of the target's type.
+   * stored type is that one. Returns an owning column of the target's type, or None when that
+   * decode finds a value of the stored type malformed, such as a truncated double: Spark reads
+   * the value before it casts it and raises MALFORMED_VARIANT, which the CPU then raises, while
+   * the first call does not read the payload of a mismatched row.
    */
   def convertMismatched(
       extraction: GpuVariantExtraction.TypedExtraction,
-      sources: Seq[Int]): ColumnVector = {
+      sources: Seq[Int]): Option[ColumnVector] = {
     val to = sparkType(extraction.target.dtype)
-    sources.foldLeft(extraction.getValue.incRefCount()) { (current, source) =>
-      withResource(current) { _ =>
-        val (dtype, from) = storedType(source)
-        val converted = withResource(extraction.decodeStored(dtype)) { stored =>
-          tryCast(stored, from, to)
-        }
-        withResource(converted) { _ =>
-          val isSource = withResource(Scalar.fromUnsignedByte(source.toByte)) { id =>
-            extraction.getSourceTypes.equalTo(id)
+    sources.foldLeft(Option(extraction.getValue.incRefCount())) { (previous, source) =>
+      previous.flatMap { current =>
+        withResource(current) { _ =>
+          val (dtype, from) = storedType(source)
+          extraction.withStoredDecode(dtype) { stored =>
+            if (stored.statusCounts.lift(Malformed).getOrElse(0L) > 0) {
+              None
+            } else {
+              withResource(tryCast(stored.getValue, from, to)) { converted =>
+                val isSource = withResource(Scalar.fromUnsignedByte(source.toByte)) { id =>
+                  extraction.getSourceTypes.equalTo(id)
+                }
+                Some(withResource(isSource)(_.ifElse(converted, current)))
+              }
+            }
           }
-          withResource(isSource)(_.ifElse(converted, current))
         }
       }
     }

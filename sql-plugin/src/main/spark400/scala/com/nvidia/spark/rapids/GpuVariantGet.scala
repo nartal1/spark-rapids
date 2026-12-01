@@ -90,7 +90,12 @@ case class GpuVariantGetMeta(
     val path = GpuVariantGet.parseSupportedPath(expr.path).get
     val cpuFallback = expr.copy(
       child = BoundReference(0, expr.child.dataType, expr.child.nullable))
-    GpuVariantGet(lhs, path, expr.targetType, cpuFallback, VariantCoercion.On)
+    // Doubles and floats read as STRING are converted with the plugin's cast of a floating-point
+    // value to a string, so they follow its config; other stored types and targets are not.
+    val coercion =
+      if (conf.isCastFloatToStringEnabled) VariantCoercion.On
+      else VariantCoercion.On.copy(castFloatToString = false)
+    GpuVariantGet(lhs, path, expr.targetType, cpuFallback, coercion)
   }
 }
 
@@ -284,7 +289,8 @@ object GpuVariantGet extends Logging {
    * `isVariantTypedDecimalCudfAvailable`), whose checks then read the encoded precision and
    * scale. Integer targets accept every encoded width, as `decodeAnyWidthInteger` does. With
    * `coercion` enabled and a cuDF that has the TRY cast, values stored as another type are
-   * converted as Spark does, by cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`).
+   * converted as Spark does, by cuDF and by the plugin's GPU cast (see `GpuVariantCoercion`);
+   * a STRING target also converts doubles and floats when `coercion.castFloatToString` allows.
    */
   private[rapids] def typedTarget(
       path: String,
@@ -294,7 +300,8 @@ object GpuVariantGet extends Logging {
     val tryCast = coercion.enabled && isVariantTryCastCudfAvailable
     def target(dtype: DType, anyWidthInteger: Boolean = false, decimalPrecision: Int = 0) = {
       val gpuCastSources =
-        if (tryCast) GpuVariantCoercion.gpuCastSources(dt) else Set.empty[Int]
+        if (tryCast) GpuVariantCoercion.gpuCastSources(dt, coercion.castFloatToString)
+        else Set.empty[Int]
       Some(GpuVariantExtraction.TypedTarget(path, dtype, anyWidthInteger, tryCast,
         gpuCastSources, decimalPrecision))
     }
@@ -451,14 +458,15 @@ object GpuVariantGet extends Logging {
   /**
    * The decoded value of a fused extraction as an owning column, or None when any row needs
    * Spark's CPU semantics, so that the caller evaluates the field on the CPU. Mismatched rows
-   * that the plugin's GPU cast converts are converted here. See `typedCoverage`.
+   * that the plugin's GPU cast converts are converted here, unless their stored values turn out
+   * malformed. See `typedCoverage`.
    */
   private[rapids] def decodeTypedField(
       extraction: GpuVariantExtraction.TypedExtraction): Option[ColumnVector] =
     NvtxRegistry.VARIANT_DECODE {
-      typedCoverage(extraction).map { sources =>
+      typedCoverage(extraction).flatMap { sources =>
         if (sources.isEmpty) {
-          extraction.getValue.incRefCount()
+          Some(extraction.getValue.incRefCount())
         } else {
           GpuVariantCoercion.convertMismatched(extraction, sources)
         }

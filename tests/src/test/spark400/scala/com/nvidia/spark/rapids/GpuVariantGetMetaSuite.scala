@@ -387,4 +387,39 @@ class GpuVariantGetMetaSuite extends AnyFunSuite {
       }
     }
   }
+
+  test("doubles and floats read as STRING follow spark.rapids.sql.castFloatToString.enabled") {
+    def plan(target: DataType, settings: (String, String)*): GpuVariantGet = {
+      val conf = new RapidsConf(Map(
+        RapidsConf.ENABLE_CPU_BRIDGE.key -> "true",
+        RapidsConf.INCOMPATIBLE_OPS.key -> "true") ++ settings)
+      val meta = GpuOverrides.wrapExpr(VariantGet(
+        BoundReference(0, VariantType, nullable = true), Literal("$.a"), target,
+        failOnError = false, timeZoneId = Some("UTC")), conf, None)
+      meta.tagForGpu()
+      assert(meta.canThisBeReplaced)
+      meta.convertToGpu().asInstanceOf[GpuVariantGet]
+    }
+    def gpuCastSources(gpu: GpuVariantGet): Set[Int] =
+      GpuVariantGet.typedTargetIfAvailable(gpu.path, gpu.dataType, gpu.coercion).get
+        .gpuCastSources
+    import GpuVariantCoercion.{DoubleSource, FloatSource, StringSource}
+    // Enabled by default, as for CAST(double AS STRING): the GPU cast converts them.
+    val enabled = plan(StringType)
+    assert(enabled.coercion == VariantCoercion.On && enabled.coercion.castFloatToString)
+    assert(gpuCastSources(enabled) == Set(DoubleSource, FloatSource))
+    assert(gpuCastSources(plan(StringType, RapidsConf.ENABLE_CAST_FLOAT_TO_STRING.key -> "true"))
+      == Set(DoubleSource, FloatSource))
+    // Disabled, they are converted on the CPU, but the expression stays on the GPU for the other
+    // stored types, and the other targets are unaffected.
+    val disabled = plan(StringType, RapidsConf.ENABLE_CAST_FLOAT_TO_STRING.key -> "false")
+    assert(disabled.coercion == VariantCoercion(enabled = true, castFloatToString = false))
+    assert(gpuCastSources(disabled).isEmpty)
+    assert(GpuVariantGet.typedTargetIfAvailable(disabled.path, StringType, disabled.coercion)
+      .get.sparkTryCast)
+    assert(gpuCastSources(plan(IntegerType, RapidsConf.ENABLE_CAST_FLOAT_TO_STRING.key ->
+      "false")) == Set(StringSource))
+    // Fields planned with the cast enabled and disabled are not combined.
+    assert(new VariantGetCombiner(disabled) != new VariantGetCombiner(enabled))
+  }
 }

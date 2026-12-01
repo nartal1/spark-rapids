@@ -462,6 +462,15 @@ raises its error. Any row requiring the bridge sends the entire input batch thro
 evaluation, even when the surrounding plan contains `GpuVariantGet`. Temporary extraction and
 decoding columns are released before CPU conversion.
 
+A `string` target converts a value stored as a double or float with the GPU cast of a
+floating-point value to a string, which prints the shortest digits that read back as the value.
+Spark prints with Java's `Double.toString` and `Float.toString`, which on Java 17 print more
+digits for some values: for example `1.23456789012345664E17` in Spark is
+`1.2345678901234566E17` on the GPU, and `4.9E-324` is `5.0E-324`. Both texts read back as the
+same value. See [Float to String](#float-to-string); with
+[`spark.rapids.sql.castFloatToString.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToString.enabled)
+set to `false`, these rows use the bridge.
+
 Unconditional `try_variant_get` expressions over the same input within one operator are
 combined into one GPU extraction, and the extractions that need the bridge for a batch are
 evaluated together in one CPU pass, row by row, while the others stay on the GPU. Results are
@@ -1064,6 +1073,10 @@ The cuDF plugin uses a method based on [ryu](https://github.com/ulfjack/ryu) whe
 
 This configuration is enabled by default. To disable this operation on the GPU set
 [`spark.rapids.sql.castFloatToString.enabled`](additional-functionality/advanced_configs.md#sql.castFloatToString.enabled) to `false`.
+
+`try_variant_get` of a Variant value stored as a double or float with a `string` target uses the
+same conversion, so its text can differ from Spark's in the same way, and the same configuration
+disables it: the rows then use the CPU bridge. See [Variant field extraction](#variant-field-extraction).
 
 The `format_number` function also uses [ryu](https://github.com/ulfjack/ryu) as the solution when formatting floating-point data types to 
 strings, so results may differ from Spark in the same way. To disable this on the GPU, set 
