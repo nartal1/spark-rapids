@@ -400,10 +400,18 @@ private[rapids] object GpuVariantExtraction {
      * The value at this path decoded as exactly `dtype` with one more fused call, without any
      * conversion: rows stored as another type are null. The caller owns the column.
      */
-    def decodeStored(dtype: DType): ColumnVector = {
-      val results = extractTyped(cudfVariant, Seq(TypedTarget(path, dtype, false)),
-        unknownTypeMask)
-      withResource(results)(_.head.getValue.incRefCount())
+    def decodeStored(dtype: DType): ColumnVector =
+      withStoredDecode(dtype)(_.getValue.incRefCount())
+
+    /**
+     * Calls `f` with this path decoded as exactly `dtype` by one more fused call, without any
+     * conversion, with that call's status counts. The extraction is borrowed only for the call.
+     */
+    def withStoredDecode[T](dtype: DType)(f: TypedExtraction => T): T = {
+      val stored = TypedTarget(path, dtype, false)
+      withResource(extractTyped(cudfVariant, Seq(stored), unknownTypeMask)) { results =>
+        f(new TypedExtraction(results.head, cudfVariant, stored, checks, unknownTypeMask))
+      }
     }
 
     /** See `Extraction.failsVariantConstructor`. */
