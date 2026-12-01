@@ -12,6 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
+import random
+import struct
+
 import pytest
 
 from asserts import (assert_cpu_and_gpu_are_equal_collect_with_capture,
@@ -1716,10 +1720,11 @@ def test_variant_try_get_object_lookup_matches_spark(metadata, value, path, targ
 # try_variant_get of a value stored as another type than the target. Spark casts the stored
 # value with a TRY cast; the GPU converts every pair below without the CPU bridge: cuDF converts
 # the numeric, boolean and decimal pairs and booleans, integers, decimals and UUIDs to STRING,
-# the plugin's GPU cast converts strings to booleans and integers, and objects, arrays and UUIDs
-# read as anything but STRING are null. Doubles and floats read as STRING need Java 17's text,
-# and strings read as DOUBLE or FLOAT Java's correctly rounded parse, which the GPU casts do not
-# give, so those stay on the CPU.
+# the plugin's GPU cast converts strings to booleans and integers, and doubles and floats to
+# STRING, and objects, arrays and UUIDs read as anything but STRING are null. Strings read as
+# DOUBLE or FLOAT need Java's correctly rounded parse, which the GPU cast does not give, so those
+# stay on the CPU. The GPU's text of a double or float is the shortest that reads back as the
+# value, which is not always Java 17's (see test_variant_try_get_double_float_string_values).
 def _sql_string(s):
     # A SQL expression for a Python string, with control characters through char().
     parts = []
@@ -1794,6 +1799,8 @@ def _write_coercion_variant_parquet(spark, path, sources, partitions=1):
 _coercion_targets = ['boolean', 'tinyint', 'smallint', 'int', 'bigint', 'float', 'double',
                      'string']
 
+_cast_float_to_string_key = 'spark.rapids.sql.castFloatToString.enabled'
+
 
 def _assert_cpu_bridge_used(gpu_plan, expected):
     # The bridge of a Variant extraction is created at run time, so it is not in the plan; its
@@ -1821,8 +1828,9 @@ def test_variant_try_get_other_stored_types_on_gpu(spark_tmp_path, target, combi
 
     def do_it(spark):
         df = spark.read.parquet(data_path)
-        # An object or array read as STRING is its JSON, a double or float read as STRING Java's
-        # text and a string read as a float Java's parse, which need the CPU; see below.
+        # An object or array read as STRING is its JSON and a string read as a float Java's
+        # parse, which need the CPU; see below. A double or float read as STRING is not always
+        # Java 17's text, so it is compared below, where the texts may differ.
         excluded = set()
         if 'string' in targets:
             excluded |= {'object', 'array', 'double', 'float'}
@@ -1902,10 +1910,15 @@ _coercion_bridge_params = [
     pytest.param("TIMESTAMP_NTZ'2024-01-02 03:04:05'", 'double', {}, id='timestamp_ntz-double'),
     pytest.param("TIMESTAMP'2024-01-02 03:04:05'", 'bigint', {}, id='timestamp-bigint'),
     pytest.param("TIMESTAMP'2024-01-02 03:04:05'", 'boolean', {}, id='timestamp-boolean'),
-    # No GPU cast of these to STRING; the GPU's text of a double or float is not Java 17's.
+    # No GPU cast of these to STRING.
     pytest.param("DATE'2024-01-02'", 'string', {}, id='date-string'),
-    pytest.param("CAST('1.2345678901234567E17' AS DOUBLE)", 'string', {}, id='double-string'),
-    pytest.param("CAST('1.23456792E8' AS FLOAT)", 'string', {}, id='float-string'),
+    # Doubles and floats read as STRING follow spark.rapids.sql.castFloatToString.enabled, as
+    # CAST(double AS STRING) does: disabled, they use the bridge and print Java 17's digits. (The
+    # test session disables it by default; it is set here to say so.)
+    pytest.param("CAST('1.2345678901234567E17' AS DOUBLE)", 'string',
+                 {_cast_float_to_string_key: 'false'}, id='double-string-cast-disabled'),
+    pytest.param("CAST('1.23456792E8' AS FLOAT)", 'string', {_cast_float_to_string_key: 'false'},
+                 id='float-string-cast-disabled'),
     # The GPU cast from a string to a float is not always Java's correctly rounded parse.
     pytest.param("'1.7976931348623157E307'", 'double', {}, id='string-double'),
     pytest.param("'1.00000017881393432617187499'", 'float', {}, id='string-float'),
@@ -1954,6 +1967,9 @@ def test_variant_try_get_other_stored_types_use_cpu_bridge(spark_tmp_path, expr,
     pytest.param(b'\x03\x01\x00\x01\x3c', id='truncated-binary'),
     # [timestamp in nanoseconds], which Spark 4.0 to 4.2 do not recognize.
     pytest.param(b'\x03\x01\x00\x09\x48' + b'\x00' * 8, id='timestamp-nanos'),
+    # [double] and [float] with part of the payload cut off.
+    pytest.param(b'\x03\x01\x00\x05\x1c\x00\x00\x00\x00', id='truncated-double'),
+    pytest.param(b'\x03\x01\x00\x03\x38\x00\x00', id='truncated-float'),
 ])
 @pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
 def test_variant_try_get_other_stored_type_errors_preserved(value, combined):
@@ -1968,10 +1984,350 @@ def test_variant_try_get_other_stored_type_errors_preserved(value, combined):
 
     conf = {'spark.sql.adaptive.enabled': 'false',
             'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            _cast_float_to_string_key: 'true',
             _combined_variant_get_key: str(combined).lower()}
     error = 'UNKNOWN_PRIMITIVE_TYPE_IN_VARIANT' if value[4] == 0x48 else 'MALFORMED_VARIANT'
     assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), error)
     assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), error)
+
+
+# try_variant_get of a DOUBLE or FLOAT to STRING is Spark's cast, Double.toString or
+# Float.toString. The GPU converts these rows with the plugin's cast of a floating-point value to
+# a string, as CAST(double AS STRING), when spark.rapids.sql.castFloatToString.enabled is true
+# (the default). That cast prints the shortest digits that read back as the value, which Java 17
+# does not always print (1.23456789012345664E17, not 1.2345678901234566E17), so where Java 17
+# prints more digits the texts are compared by the value they read back as.
+def _double_from_bits(h):
+    return struct.unpack('>d', bytes.fromhex(h))[0]
+
+
+def _float_from_bits(h):
+    return struct.unpack('>f', bytes.fromhex(h))[0]
+
+
+def _double_neighbours(x):
+    bits = struct.unpack('>q', struct.pack('>d', x))[0]
+    return [struct.unpack('>d', struct.pack('>q', bits + k))[0] for k in (-1, 0, 1)]
+
+
+def _float_neighbours(x):
+    bits = struct.unpack('>i', struct.pack('>f', x))[0]
+    return [struct.unpack('>f', struct.pack('>i', bits + k))[0] for k in (-1, 0, 1)]
+
+
+# Values whose Java 17 digits are not the shortest, from cuDF's Java 17 table, and the
+# neighbours of 2.0E-3.
+_java17_non_shortest_doubles = (
+    '437b69b4ba630f34 437b69b4ba630f33 437b69b4ba630f36 437b69b4ba630f32 44b52d02c7e14af6 '
+    '447c7e83209e90b2 4376345785d8a001 4376345785d89fff 43abc16d674ec801 43abc16d674ec7fe '
+    '43a0e30c2d480caf 43602cf0b0cc567d 43dca5f7c49d14ac 43badaa6ebbf4829 43d1be9ce92923c1 '
+    '43df7b1484b8247a 43c76112272fd120 43ab328f61bfd3da 43dfb16df8bcbc2f 43aaefb6cb9ad23c '
+    '43a6261367a7a30d 43dcf6d1c1123069 43993f6e65ae58bf 43de3e288a5cc6f6 43d8bbbbe6a17c95 '
+    '43a11bde34846ead 43aaff72092ea209 43b9b23b750f122d 43dbd21394104686 43d0a43a8969560b '
+    '43d84d9940fa35cb 43ce916920ebdd9d 43cb30e5eeeaf474 43a8bd9e56eeade4 43d477bf47b7d73e '
+    '5100000000000000 437d5487d0fd1107 0e80000000000000 43674d77a0000000 0000000000000012'
+).split()
+_java17_non_shortest_floats = (
+    '4ceb79a3 4ceb79a2 4ceb79a0 501502fc 501502f6 5c435e36 5e189c56 58b12bde 5a0a50f3 '
+    '522beaf2 53f5fbd8 571d998d 57b5a17c 51b25240 4fd3332f 5bdd5547 5c6bf380 4d6acae6 '
+    '5e6d057d 51cce3c2 4edf6d7f 00000004 00000007 00000200 00800000'
+).split()
+
+
+def _double_float_text_values(kind):
+    """(stored type, value) pairs of one kind of doubles and floats."""
+    if kind == 'specials':
+        doubles = [0.0, -0.0, float('nan'), float('inf'), float('-inf')] + [
+            _double_from_bits(h) for h in (
+                '0000000000000001', '8000000000000001', '0000000000000002', '0000000000000003',
+                '000fffffffffffff', '0008000000000000', '00000000000003e8', '0010000000000000',
+                '0010000000000001', '7fefffffffffffff', '7feffffffffffffe', 'ffefffffffffffff')]
+        floats = [0.0, -0.0, float('nan'), float('inf'), float('-inf')] + [
+            _float_from_bits(h) for h in ('00000001', '80000001', '00000002', '007fffff',
+                                          '00400000', '00800000', '00800001', '7f7fffff',
+                                          'ff7fffff')]
+    elif kind == 'boundaries':
+        # Plain notation for 1e-3 <= |v| < 1e7, else computerized scientific notation.
+        doubles = [v * sign for x in (1e-3, 1e7, 1e-4, 1e8, 1e-2, 1e6)
+                   for v in _double_neighbours(x) for sign in (1, -1)]
+        floats = [v * sign for x in (1e-3, 1e7, 1e-4, 1e8)
+                  for v in _float_neighbours(x) for sign in (1, -1)]
+    elif kind == 'non_shortest':
+        doubles = [_double_from_bits(h) for h in _java17_non_shortest_doubles] + \
+            _double_neighbours(2.0e-3) + [-_double_from_bits(_java17_non_shortest_doubles[0])]
+        floats = [_float_from_bits(h) for h in _java17_non_shortest_floats] + \
+            _float_neighbours(2.0e-3)
+    else:
+        # Random bit patterns, every exponent, and realistic values.
+        rng = random.Random(20261129)
+        doubles = [_double_from_bits('%016x' % rng.getrandbits(64)) for _ in range(300)] + \
+            [rng.randint(-10 ** 6, 10 ** 6) / 1000.0 for _ in range(200)]
+        floats = [_float_from_bits('%08x' % rng.getrandbits(32)) for _ in range(300)] + \
+            [_float_from_bits(struct.pack('>f', rng.randint(-10 ** 5, 10 ** 5) / 100.0).hex())
+             for _ in range(200)]
+    return [('double', d) for d in doubles] + [('float', f) for f in floats]
+
+
+def _write_double_float_variant_parquet(spark, path, values):
+    from pyspark.sql.types import DoubleType, FloatType, LongType, StringType, StructField, \
+        StructType
+    schema = StructType([StructField('id', LongType()), StructField('src', StringType()),
+                         StructField('d', DoubleType()), StructField('f', FloatType())])
+    rows = [(i, src, value if src == 'double' else None, value if src == 'float' else None)
+            for i, (src, value) in enumerate(values)]
+    # Other stored types, a Variant null, a missing path and a SQL null between them.
+    spark.createDataFrame(rows, schema).createOrReplaceTempView('double_float_values')
+    n = len(rows)
+    spark.sql(f"""
+      SELECT id, src, to_variant_object(named_struct('x', CASE src
+          WHEN 'double' THEN CAST(d AS VARIANT) ELSE CAST(f AS VARIANT) END)) AS v
+        FROM double_float_values
+      UNION ALL SELECT {n}, 'bigint', to_variant_object(named_struct('x', CAST(7 AS BIGINT)))
+      UNION ALL SELECT {n + 1}, 'decimal',
+        to_variant_object(named_struct('x', CAST('-12.50' AS DECIMAL(9, 2))))
+      UNION ALL SELECT {n + 2}, 'string', to_variant_object(named_struct('x', '1.5'))
+      UNION ALL SELECT {n + 3}, 'boolean', to_variant_object(named_struct('x', true))
+      UNION ALL SELECT {n + 4}, 'variant_null', parse_json('{{"x":null}}')
+      UNION ALL SELECT {n + 5}, 'missing', parse_json('{{"y":1}}')
+      UNION ALL SELECT {n + 6}, 'sql_null', CAST(NULL AS VARIANT)
+    """).repartition(2).write.mode('overwrite').parquet(path)
+
+
+def _significant_digits(text):
+    """The number of significant digits of Java's or the GPU's text of a finite value."""
+    return len(text.lstrip('-').split('E')[0].replace('.', '').strip('0')) or 1
+
+
+def _shortest_digits(value, is_float):
+    """The fewest significant digits of a text that reads back as the finite `value`."""
+    if value == 0:
+        return 1
+    if is_float:
+        target = struct.pack('>f', value)
+        return next(p for p in range(1, 10)
+                    if struct.pack('>f', float('%.*e' % (p - 1, value))) == target)
+    # Python's repr is the shortest text that reads back as the double.
+    return _significant_digits(repr(value).upper())
+
+
+def _reads_back_as(text, value, is_float):
+    fmt = '>f' if is_float else '>d'
+    parsed = float(text)
+    if math.isnan(value):
+        return math.isnan(parsed)
+    return struct.pack(fmt, parsed) == struct.pack(fmt, value)
+
+
+def _assert_float_text(cpu_text, gpu_text, value, is_float):
+    """
+    Spark's text of a double or float, `cpu_text`, and the GPU's: the same, unless Java 17 prints
+    more digits than the shortest that read back as `value`, which the GPU prints instead. Returns
+    whether they differ.
+    """
+    assert _reads_back_as(cpu_text, value, is_float), (cpu_text, value)
+    if cpu_text == gpu_text:
+        return False
+    assert math.isfinite(value) and value != 0, (cpu_text, gpu_text)
+    shortest = _shortest_digits(value, is_float)
+    assert _significant_digits(cpu_text) > shortest, \
+        f'GPU {gpu_text} differs from Spark {cpu_text}, which is the shortest text'
+    assert _significant_digits(gpu_text) == shortest, (cpu_text, gpu_text)
+    assert _reads_back_as(gpu_text, value, is_float), (cpu_text, gpu_text)
+    return True
+
+
+def _float_text_conf(combined, extra=None):
+    # The test session disables the GPU cast of a floating-point value to a string by default.
+    conf = _coercion_conf(combined, extra)
+    conf['spark.rapids.sql.incompatibleOps.enabled'] = 'true'
+    conf.setdefault(_cast_float_to_string_key, 'true')
+    return conf
+
+
+def _collect_cpu_and_gpu(do_it, conf):
+    """Spark's rows and the GPU's, sorted by the first column, and the GPU's executed plan."""
+    def collect(spark, gpu):
+        df = do_it(spark)
+        rows = df.collect()
+        if gpu:
+            spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback \
+                .assertContains(df._jdf, 'GpuVariantGet')
+        return sorted(rows, key=lambda r: r[0]), df._jdf.queryExecution().executedPlan()
+    cpu, _ = with_cpu_session(lambda spark: collect(spark, False), conf=conf)
+    gpu, gpu_plan = with_gpu_session(lambda spark: collect(spark, True), conf=conf)
+    assert len(cpu) > 0 and len(cpu) == len(gpu)
+    return cpu, gpu, gpu_plan
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('kind', ['specials', 'boundaries', 'non_shortest', 'random'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_double_float_string_values(spark_tmp_path, kind, combined):
+    # Doubles and floats read as STRING beside the same path read as BIGINT, with the other
+    # stored types around them: no batch uses the CPU bridge, a value whose Java 17 text is the
+    # shortest has Spark's text, and any other has the shortest text that reads back as it.
+    data_path = spark_tmp_path + '/VARIANT_DOUBLE_STRING_PARQUET'
+    values = _double_float_text_values(kind)
+    _with_cpu_variant_session(
+        lambda spark: _write_double_float_variant_parquet(spark, data_path, values))
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id', 'src', "try_variant_get(v, '$.x', 'string') AS x_string",
+            "try_variant_get(v, '$.x', 'bigint') AS x_bigint")
+
+    cpu, gpu, gpu_plan = _collect_cpu_and_gpu(do_it, _float_text_conf(combined))
+    _assert_cpu_bridge_used(gpu_plan, False)
+    differ = 0
+    for c, g in zip(cpu, gpu):
+        assert c['id'] == g['id'] and c['x_bigint'] == g['x_bigint'], (c, g)
+        if c['src'] in ('double', 'float') and c['x_string'] is not None:
+            _, value = values[c['id']]
+            differ += _assert_float_text(c['x_string'], g['x_string'], value,
+                                         c['src'] == 'float')
+        else:
+            assert c['x_string'] == g['x_string'], (c, g)
+    if kind == 'non_shortest':
+        assert differ > 0, 'Expected values whose Java 17 text is not the shortest'
+
+
+def _float_or_double_text_matches(cpu_text, gpu_text):
+    # The texts in one column of the mixed batches, whose stored types vary: the same, or both
+    # the text of one double or one float, the GPU's with fewer digits.
+    if cpu_text == gpu_text:
+        return True
+    if cpu_text is None or gpu_text is None:
+        return False
+    try:
+        cpu_value, gpu_value = float(cpu_text), float(gpu_text)
+    except ValueError:
+        return False
+    same = cpu_value == gpu_value or (
+        _significant_digits(cpu_text) <= 9 and
+        struct.pack('>f', cpu_value) == struct.pack('>f', gpu_value))
+    return same and _significant_digits(gpu_text) < _significant_digits(cpu_text)
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_double_float_string_mixed_batches(spark_tmp_path, combined):
+    # Fields that drift between doubles, floats, integers, decimals, strings, booleans, Variant
+    # nulls and missing rows, over 3 partitions, read as STRING beside other targets that the
+    # GPU converts every stored type of $.a to: no batch needs the CPU bridge. $.o.x crosses 1e7
+    # and $.s 1e-3, where the notation changes; $.w holds large doubles printed in scientific
+    # notation.
+    data_path = spark_tmp_path + '/VARIANT_DOUBLE_STRING_DRIFT_PARQUET'
+
+    def write(spark):
+        spark.sql("""
+          SELECT id, CASE WHEN id % 13 = 0 THEN parse_json('{"i":1}') ELSE to_variant_object(
+            named_struct(
+              'a', CASE id % 10 WHEN 0 THEN CAST(id / 7D AS VARIANT)
+                                WHEN 1 THEN CAST(CAST(id / 3 AS FLOAT) AS VARIANT)
+                                WHEN 2 THEN CAST(id * 1000003 AS VARIANT)
+                                WHEN 3 THEN CAST(CAST(id / 8 AS DECIMAL(12, 3)) AS VARIANT)
+                                WHEN 4 THEN CAST(CAST(id * 11 AS STRING) AS VARIANT)
+                                WHEN 5 THEN parse_json('null')
+                                WHEN 6 THEN CAST(id % 4 = 0 AS VARIANT)
+                                ELSE CAST(-id * 1.2345678901234567E15D AS VARIANT) END,
+              'o', named_struct('x', 9999990D + id / 100D),
+              's', CASE WHEN id % 3 = 0 THEN CAST(CAST(id * 1E-6D AS FLOAT) AS VARIANT)
+                        ELSE CAST(id * 1E-6D AS VARIANT) END,
+              'w', CAST(POW(10D, id % 40) * 1.2345678901234567D AS VARIANT))) END AS v
+          FROM range(3000)
+          UNION ALL SELECT 3000, CAST(NULL AS VARIANT)
+          UNION ALL SELECT 3001, parse_json('{}')
+        """).repartition(3).write.mode('overwrite').parquet(data_path)
+
+    _with_cpu_variant_session(write)
+    string_columns = ['a_string', 'o_x_string', 's_string', 'w_string', 'i_string',
+                      'missing_string']
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id',
+            "try_variant_get(v, '$.a', 'string') AS a_string",
+            "try_variant_get(v, '$.a', 'boolean') AS a_boolean",
+            "try_variant_get(v, '$.a', 'bigint') AS a_bigint",
+            "try_variant_get(v, '$.o.x', 'string') AS o_x_string",
+            "try_variant_get(v, '$.o.x', 'double') AS o_x_double",
+            "try_variant_get(v, '$.s', 'string') AS s_string",
+            "try_variant_get(v, '$.w', 'string') AS w_string",
+            "try_variant_get(v, '$.i', 'string') AS i_string",
+            "try_variant_get(v, '$.missing', 'string') AS missing_string")
+
+    cpu, gpu, gpu_plan = _collect_cpu_and_gpu(do_it, _float_text_conf(combined))
+    _assert_cpu_bridge_used(gpu_plan, False)
+    for c, g in zip(cpu, gpu):
+        for name in c.asDict():
+            if name in string_columns:
+                assert _float_or_double_text_matches(c[name], g[name]), (name, c, g)
+            else:
+                assert c[name] == g[name], (name, c, g)
+
+
+@incompat
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('enabled', [True, False], ids=['cast_enabled', 'cast_disabled'])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_double_float_string_cast_config(spark_tmp_path, enabled, combined):
+    # Doubles and floats whose Java 17 text is the shortest, read as STRING, give Spark's text
+    # either way: with spark.rapids.sql.castFloatToString.enabled on the GPU, with no CPU bridge
+    # in the plan or run, and with it disabled through the bridge, which runs for these rows.
+    data_path = spark_tmp_path + '/VARIANT_DOUBLE_STRING_CONFIG_PARQUET'
+    sources = [('double', f"CAST('{d}' AS DOUBLE)") for d in
+               ['1.5', '-2.5', '0.1', '1.0E7', '9999999.0', '0.001', '1.0E-4', '1.0E21', 'NaN',
+                '-Infinity', '-0.0', '2.2250738585072014E-308', '1.7976931348623157E308']]
+    sources += [('float', f"CAST('{f}' AS FLOAT)") for f in
+                ['0.1', '1.0E10', '-0.0', '1.0E-5', 'Infinity', '3.4028235E38', '100.0']]
+    sources += [('bigint', 'CAST(7 AS BIGINT)'), ('string', "'8'"), ('boolean', 'true')]
+    _with_cpu_variant_session(
+        lambda spark: _write_coercion_variant_parquet(spark, data_path, sources))
+
+    def do_it(spark):
+        return spark.read.parquet(data_path).selectExpr(
+            'id', 'src', "try_variant_get(v, '$.x', 'string') AS x",
+            "try_variant_get(v, '$.x', 'bigint') AS x_bigint").orderBy('id')
+
+    # No GpuCpuBridge in the plan either way; the bridge metrics show whether a batch used it.
+    assert_cpu_and_gpu_are_equal_collect_with_capture(
+        do_it, exist_classes='GpuProjectExec,GpuVariantGet',
+        conf=_coercion_conf(combined, {_cast_float_to_string_key: str(enabled).lower()}),
+        require_non_empty=True,
+        gpu_plan_assertion=lambda cpu, gpu: _assert_cpu_bridge_used(gpu, not enabled))
+
+
+@incompat
+@allow_non_gpu('RDDScanExec')
+@validate_execs_in_gpu_plan('GpuProjectExec')
+@pytest.mark.parametrize('combined', _combined_params)
+@pytest.mark.parametrize('value', [
+    # [double] and [float] with part of the payload cut off. Spark reads the value before it
+    # casts it to STRING, so it raises even in try_variant_get.
+    pytest.param(b'\x03\x01\x00\x05\x1c\x00\x00\x00\x00', id='truncated-double'),
+    pytest.param(b'\x03\x01\x00\x03\x38\x00\x00', id='truncated-float'),
+])
+@pytest.mark.skipif(is_before_spark_400(), reason='VariantType is available in Spark 4.0+')
+def test_variant_try_get_double_float_string_errors_preserved(value, combined):
+    # Only STRING targets, so that the GPU cast of the double or float is what would read it.
+    from pyspark.sql.types import VariantVal
+
+    def do_it(spark):
+        double = b'\x03\x01\x00\x09\x1c' + struct.pack('<d', 2.5)
+        rows = [(VariantVal(double, b'\x01\x00\x00'),),
+                (VariantVal(value, b'\x01\x00\x00'),)]
+        return spark.createDataFrame(rows, 'v variant').selectExpr(
+            "try_variant_get(v, '$[0]', 'string') AS x",
+            "try_variant_get(v, '$[1]', 'string') AS y").collect()
+
+    conf = {'spark.sql.adaptive.enabled': 'false',
+            'spark.rapids.sql.incompatibleOps.enabled': 'true',
+            _cast_float_to_string_key: 'true',
+            _combined_variant_get_key: str(combined).lower()}
+    assert_spark_exception(lambda: with_cpu_session(do_it, conf=conf), 'MALFORMED_VARIANT')
+    assert_spark_exception(lambda: with_gpu_session(do_it, conf=conf), 'MALFORMED_VARIANT')
 
 
 # try_variant_get to DECIMAL(p, s). cuDF decodes a stored decimal as Spark does (HALF_UP, null on
