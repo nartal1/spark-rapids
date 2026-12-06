@@ -448,6 +448,65 @@ def test_delta_low_shuffle_merge_accepts_non_effective_duplicate_matches(
         conf=_delta_merge_conf(reader_type), assert_func=_assert_collect_with_counters)
 
 
+_TOUCHED_FILE_REWRITE_MERGES = {
+    "upsert": ("WHEN MATCHED THEN UPDATE SET d.b = s.b "
+               "WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a, s.b)"),
+    "conditional_update_delete": ("WHEN MATCHED AND s.b > 0 THEN DELETE "
+                                  "WHEN MATCHED AND s.b < -100 THEN UPDATE SET d.b = s.b"),
+    "not_matched_by_source": ("WHEN MATCHED THEN UPDATE SET d.b = s.b "
+                              "WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a, s.b) "
+                              "WHEN NOT MATCHED BY SOURCE AND pmod(d.a, 4) = 0 THEN DELETE "
+                              "WHEN NOT MATCHED BY SOURCE AND pmod(d.a, 4) = 1 "
+                              "THEN UPDATE SET d.b = d.b + 1"),
+    "duplicate_delete": "WHEN MATCHED THEN DELETE",
+}
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks_version(17, 3),
+                    reason="DBR 17.3 rewrites touched files over the deletion vector threshold")
+@pytest.mark.parametrize("merge_kind", list(_TOUCHED_FILE_REWRITE_MERGES), ids=idfn)
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+@pytest.mark.parametrize("reader_type", low_shuffle_merge_reader_types, ids=idfn)
+def test_delta_low_shuffle_merge_over_deletion_vector_threshold(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf, reader_type):
+    # A zero threshold makes every non-empty set of temporary deletion vectors too large. Without
+    # CDF, the touched files are then rewritten in the low shuffle merge transaction with a join
+    # over all of their rows, which must not fall back; with CDF, the merge falls back to the
+    # classic GPU merge.
+    conf = copy_and_update(_delta_merge_conf(reader_type), {
+        "spark.rapids.sql.delta.lowShuffleMerge.deletionVector.broadcast.threshold": "0",
+        "spark.rapids.sql.test.delta.lowShuffleMerge.failOnFallback": str(not use_cdf).lower()})
+
+    def dest_table_func(spark):
+        return gen_df(
+            spark,
+            [("a", UniqueLongGen(nullable=False)),
+             ("b", IntegerGen(
+                 min_val=-1000000, max_val=1000000, nullable=False, special_cases=[]))])
+
+    def src_table_func(spark):
+        generated = dest_table_func(spark)
+        matched = generated.where(f.pmod("a", f.lit(4)) == 2).selectExpr("a", "-b AS b")
+        if merge_kind == "duplicate_delete":
+            # Several source rows match each target row; only an unconditional delete allows it.
+            return matched.unionByName(matched.selectExpr("a", "b + 1 AS b"))
+        inserted = generated.where(f.pmod("a", f.lit(4)) == 3).selectExpr(
+            "a + {} AS a".format(_INSERT_KEY_OFFSET), "b")
+        return matched.unionByName(inserted)
+
+    merge_sql = ("MERGE INTO {dest_table} d USING {src_table} s ON d.a = s.a " +
+                 _TOUCHED_FILE_REWRITE_MERGES[merge_kind])
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=False,
+        src_table_func=src_table_func, dest_table_func=dest_table_func,
+        merge_sql=merge_sql, compare_logs=False,
+        conf=conf, assert_func=_assert_collect_with_counters)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @pytest.mark.skipif(not is_databricks_version(17, 3),

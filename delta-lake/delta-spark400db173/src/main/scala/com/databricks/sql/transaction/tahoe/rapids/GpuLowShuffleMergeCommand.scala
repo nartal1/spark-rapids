@@ -671,6 +671,12 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   // those joined pairs takes a WHEN MATCHED action. The write pass must retain one pair.
   private var hasNonEffectiveDuplicateMatches: Boolean = false
 
+  // Set by shouldFallback when the temporary deletion vectors are too large to ship with the
+  // scans. The touched files are then rewritten in this transaction by joining the source with
+  // every row of those files, as the classic merge does, reusing the touched files, duplicate
+  // checks and metrics of the discovery pass instead of repeating it in a new transaction.
+  private var rewriteAllTouchedRows: Boolean = false
+
   // UDFs to update metrics
   private val incrSourceRowCountExpr: Expression = context.cmd
     .metricUpdateExpr("numSourceRowsInSecondScan", deterministic = false)
@@ -697,7 +703,9 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
    *
    * 1. Low shuffle merge requires GPU file scans for touched-file discovery and both write passes.
    * 2. The temporary deletion vectors introduce extra overhead, so it may be better to fall back
-   * when the changeset is too large.
+   * when the changeset is too large. That check needs the discovery results, so when CDF is off
+   * it does not fall back: it rewrites the touched files in this transaction instead, see
+   * [[rewriteAllTouchedRows]].
    *
    * See [[DeltaSpark400DB173Provider.getReadFileFormat]] for the reader-mode capability table
    * and the discovery-reader mapping that requires these checks before reader selection.
@@ -751,6 +759,29 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       return true
     }
 
+    // Check the size of the discovered row-index bitmaps before building the temporary deletion
+    // vectors and planning the low shuffle write, which both cost driver time and memory
+    // proportional to that size.
+    val deletionVectorSize = touchedFiles.values.map(_._1.serializedSizeInBytes()).sum
+    val maxDelVectorSize = context.rapidsConf
+      .get(DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BROADCAST_THRESHOLD)
+    if (deletionVectorSize > maxDelVectorSize) {
+      if (DeltaConfigs.CHANGE_DATA_FEED.fromMetaData(context.deltaTxn.metadata)) {
+        logWarning(
+          s"""Low shuffle merge can't be executed because broadcast deletion vector count
+             |$deletionVectorSize is large than max value $maxDelVectorSize """.stripMargin)
+        return true
+      }
+      // The discovery pass already found the touched files and validated the matches in this
+      // transaction. A new classic merge would repeat that join in a new transaction.
+      logWarning(s"Low shuffle merge temporary deletion vectors need $deletionVectorSize bytes, " +
+        s"more than ${DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BROADCAST_THRESHOLD.key}=" +
+        s"$maxDelVectorSize; rewriting all rows of the ${touchedFiles.size} touched files " +
+        "in this transaction without temporary deletion vectors.")
+      rewriteAllTouchedRows = true
+      return false
+    }
+
     // Trying to detect if we can execute the merge plan.
     val mergePlanOverrideSucceed = verifyGpuPlan(planForMergeExecution(touchedFiles)) { planMeta =>
       var targetScanCount = 0
@@ -778,16 +809,6 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       return true
     }
 
-    val deletionVectorSize = touchedFiles.values.map(_._1.serializedSizeInBytes()).sum
-    val maxDelVectorSize = context.rapidsConf
-      .get(DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BROADCAST_THRESHOLD)
-    if (deletionVectorSize > maxDelVectorSize) {
-      logWarning(
-        s"""Low shuffle merge can't be executed because broadcast deletion vector count
-           |$deletionVectorSize is large than max value $maxDelVectorSize """.stripMargin)
-      return true
-    }
-
     false
   }
 
@@ -806,10 +827,27 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   }
 
   override def execute(): Seq[FileAction] = {
-    val newFiles = context.cmd.withStatusCode("DELTA",
-      s"Rewriting ${touchedFiles.size} files and saving modified data") {
-      val df = planForMergeExecution(touchedFiles)
-      context.deltaTxn.writeFiles(df)
+    val newFiles = context.cmd.recordMergeOperation(sqlMetricName = "rewriteTimeMs") {
+      if (rewriteAllTouchedRows) {
+        context.cmd.withStatusCode("DELTA",
+          s"Rewriting all rows of ${touchedFiles.size} touched files") {
+          context.deltaTxn.writeFiles(getModifiedDF(touchedFiles))
+        }
+      } else {
+        val modifiedFiles = context.cmd.withStatusCode("DELTA",
+          s"Saving modified data of ${touchedFiles.size} touched files") {
+          context.deltaTxn.writeFiles(getModifiedDF(touchedFiles))
+        }
+        // Copy the unmodified rows in a separate job rather than in a union with the modified
+        // rows. In one stage, the GPU admits the copy tasks, which decode whole target files,
+        // using the memory footprint learned from the far smaller shuffle-read tasks of the
+        // modified-row join, and the copy tasks then retry and spill.
+        val unmodifiedFiles = context.cmd.withStatusCode("DELTA",
+          s"Copying unmodified rows of ${touchedFiles.size} touched files") {
+          context.deltaTxn.writeFiles(getUnmodifiedDF(touchedFiles))
+        }
+        modifiedFiles ++ unmodifiedFiles
+      }
     }
 
     // Update metrics
@@ -932,15 +970,22 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       // WHEN MATCHED action. File-level bitmaps provide the distinct all-match and effective-match
       // row counts without grouping every target row by (file path, row index).
       val allMatchesAreEffective = context.cmd.matchedClauses.exists(_.condition.isEmpty)
+      // Build each file's bitmap from its rows in one task. With map-side partial aggregation,
+      // AQE coalesces the small shuffle of partial bitmaps into a few partitions, and each final
+      // task then merges hundreds of partial bitmaps per file on the CPU. A shuffle with an
+      // explicit partition count is not coalesced.
+      val numBitmapPartitions = math.max(1,
+        math.min(dataSkippedFiles.size, context.spark.sparkContext.defaultParallelism))
+      val rowsByFile = matchedRows.repartition(numBitmapPartitions, filePathCol)
       val collectedRows = if (allMatchesAreEffective) {
-        matchedRows
+        rowsByFile
           .groupBy(filePathCol)
           .agg(
             expr(s"row_index_set($discoveryRowIndexCol) as row_idxes"),
             count("*").as("matchCount"))
           .collect()
       } else {
-        matchedRows
+        rowsByFile
           .groupBy(filePathCol)
           .agg(
             expr(s"row_index_set($discoveryRowIndexCol) as row_idxes"),
@@ -1175,12 +1220,18 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     }
   }
 
-  /** Generate both rewritten table rows and explicit change-data-feed rows. */
-  private def getModifiedDFWithCdf(
-      touchedFiles: Map[String, (Roaring64Bitmap, AddFile)]): DataFrame = {
+  /**
+   * Generate rewritten table rows, and with `cdcEnabled` explicit change-data-feed rows, with the
+   * merge-join processor, as GpuMergeIntoCommand.writeAllChanges does. With
+   * [[rewriteAllTouchedRows]] the output also copies every other row of the touched files.
+   */
+  private def getModifiedDFWithMergeProcessor(
+      touchedFiles: Map[String, (Roaring64Bitmap, AddFile)],
+      cdcEnabled: Boolean): DataFrame = {
     import org.apache.spark.sql.catalyst.expressions.Literal.{FalseLiteral, TrueLiteral}
 
-    val isDeleteWithDuplicateMatches = multipleMatchDeleteOnlyOvercount.nonEmpty
+    // Row ids remove the duplicate CDC rows of a delete with several matches per target row.
+    val isDeleteWithDuplicateMatches = multipleMatchDeleteOnlyOvercount.nonEmpty && cdcEnabled
     // The write pass updates numSourceRowsInSecondScan, not the discovery counter.
     val sourcePlanDF = context.cmd.mergeSourceDF
     val (targetPlanDF, rowTrackingCols, rowTrackingUpdateExprs) =
@@ -1212,7 +1263,15 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       sourceDF = sourceDF.withColumn(sourceRowIdCol, monotonically_increasing_id())
     }
 
-    val joinType = if (context.cmd.notMatchedBySourceClauses.nonEmpty) {
+    val joinType = if (rewriteAllTouchedRows) {
+      // The join of GpuMergeIntoCommand.writeAllChanges: every target row of the touched files
+      // reaches the processor, which acts on it or copies it.
+      if (hasNoInserts && context.spark.conf.get(DeltaSQLConf.MERGE_MATCHED_ONLY_ENABLED)) {
+        "rightOuter"
+      } else {
+        "fullOuter"
+      }
+    } else if (context.cmd.notMatchedBySourceClauses.nonEmpty) {
       if (hasNoInserts) "rightOuter" else "fullOuter"
     } else if (hasNoInserts &&
         context.spark.conf.get(DeltaSQLConf.MERGE_MATCHED_ONLY_ENABLED)) {
@@ -1222,7 +1281,8 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     }
     val joinedWithTargetOnlyRows =
       sourceDF.join(targetDF, DFUDFShims.exprToColumn(context.cmd.condition), joinType)
-    val rawJoinedDF = if (context.cmd.notMatchedBySourceClauses.isEmpty) {
+    val rawJoinedDF = if (rewriteAllTouchedRows ||
+        context.cmd.notMatchedBySourceClauses.isEmpty) {
       joinedWithTargetOnlyRows
     } else {
       // Target-only rows which take no action remain in the unmodified-row pass. Excluding them
@@ -1285,10 +1345,14 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       }
     }
     val rowDroppedColumnIndex = cdfTargetOutputCols.size
-    outputRowSchema = outputRowSchema
-        .add(ROW_DROPPED_COL, BooleanType)
-        .add(INCR_ROW_COUNT_COL, BooleanType)
-        .add(CDC_TYPE_COLUMN_NAME, StringType)
+    // Every output carries the control columns after the target columns, and the processor reads
+    // the row-dropped flag by position. Without CDC they are not part of the output schema.
+    if (cdcEnabled) {
+      outputRowSchema = outputRowSchema
+          .add(ROW_DROPPED_COL, BooleanType)
+          .add(INCR_ROW_COUNT_COL, BooleanType)
+          .add(CDC_TYPE_COLUMN_NAME, StringType)
+    }
 
     val materializedValues = mutable.ArrayBuffer[NamedExpression]()
     def materializeNonDeterministic(
@@ -1318,19 +1382,29 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
         incrMetricExpr: Expression): Seq[Seq[Expression]] = {
       val mainDataOutput = updateExprs :+ FalseLiteral :+ incrMetricExpr :+
           CDC_TYPE_NOT_CDC_LITERAL
-      val preImageOutput = cdfTargetOutputCols :+ FalseLiteral :+ TrueLiteral :+
-          Literal(CDC_TYPE_UPDATE_PREIMAGE)
-      val postImageOutput = mainDataOutput.dropRight(2) :+ TrueLiteral :+
-          Literal(CDC_TYPE_UPDATE_POSTIMAGE)
-      Seq(mainDataOutput, preImageOutput, postImageOutput).map(resolveOnJoinedPlan)
+      val outputs = if (cdcEnabled) {
+        val preImageOutput = cdfTargetOutputCols :+ FalseLiteral :+ TrueLiteral :+
+            Literal(CDC_TYPE_UPDATE_PREIMAGE)
+        val postImageOutput = mainDataOutput.dropRight(2) :+ TrueLiteral :+
+            Literal(CDC_TYPE_UPDATE_POSTIMAGE)
+        Seq(mainDataOutput, preImageOutput, postImageOutput)
+      } else {
+        Seq(mainDataOutput)
+      }
+      outputs.map(resolveOnJoinedPlan)
     }
 
     def deleteOutput(incrMetricExpr: Expression): Seq[Seq[Expression]] = {
       val mainDataOutput = cdfTargetOutputCols :+ TrueLiteral :+ incrMetricExpr :+
           CDC_TYPE_NOT_CDC_LITERAL
-      val deleteCdfOutput = cdfTargetOutputCols :+ FalseLiteral :+ TrueLiteral :+
-          Literal(CDC_TYPE_DELETE)
-      Seq(mainDataOutput, deleteCdfOutput).map(resolveOnJoinedPlan)
+      val outputs = if (cdcEnabled) {
+        val deleteCdfOutput = cdfTargetOutputCols :+ FalseLiteral :+ TrueLiteral :+
+            Literal(CDC_TYPE_DELETE)
+        Seq(mainDataOutput, deleteCdfOutput)
+      } else {
+        Seq(mainDataOutput)
+      }
+      outputs.map(resolveOnJoinedPlan)
     }
 
     def insertOutput(
@@ -1344,9 +1418,13 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       }
       val mainDataOutput = resolveOnJoinedPlan(
         outputExprs :+ FalseLiteral :+ incrMetricExpr :+ CDC_TYPE_NOT_CDC_LITERAL)
-      val insertCdfOutput = mainDataOutput.dropRight(2) :+ TrueLiteral :+
-          Literal(CDC_TYPE_INSERT)
-      Seq(mainDataOutput, insertCdfOutput)
+      if (cdcEnabled) {
+        val insertCdfOutput = mainDataOutput.dropRight(2) :+ TrueLiteral :+
+            Literal(CDC_TYPE_INSERT)
+        Seq(mainDataOutput, insertCdfOutput)
+      } else {
+        Seq(mainDataOutput)
+      }
     }
 
     def clauseOutput(clause: DeltaMergeIntoClause, routing: Expression)
@@ -1431,10 +1509,14 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
       outputDF = outputDF.dropDuplicates(columnsToDedupeBy)
     }
 
-    val outputAttributes = outputDF.queryExecution.analyzed.output
-    outputDF = Seq(ROW_DROPPED_COL, INCR_ROW_COUNT_COL)
-        .flatMap(name => outputAttributes.reverse.find(_.name == name))
-        .foldLeft(outputDF)((df, attr) => df.drop(DFUDFShims.exprToColumn(attr)))
+    if (cdcEnabled) {
+      // Without CDC the control columns are not in the output, and a user column could carry
+      // one of these names.
+      val outputAttributes = outputDF.queryExecution.analyzed.output
+      outputDF = Seq(ROW_DROPPED_COL, INCR_ROW_COUNT_COL)
+          .flatMap(name => outputAttributes.reverse.find(_.name == name))
+          .foldLeft(outputDF)((df, attr) => df.drop(DFUDFShims.exprToColumn(attr)))
+    }
     if (isDeleteWithDuplicateMatches) {
       outputDF = outputDF.drop(targetRowIdCol, sourceRowIdCol)
     }
@@ -1458,10 +1540,20 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
    * 2. Unmatched source rows which are deleted
    * 3. Target rows which are updated
    * 4. Target rows which are deleted
+   *
+   * With [[rewriteAllTouchedRows]] it also contains all other target rows of the touched files,
+   * copied unchanged.
    */
   private def getModifiedDF(touchedFiles: Map[String, (Roaring64Bitmap, AddFile)]): DataFrame = {
     if (DeltaConfigs.CHANGE_DATA_FEED.fromMetaData(context.deltaTxn.metadata)) {
-      return getModifiedDFWithCdf(touchedFiles)
+      require(!rewriteAllTouchedRows,
+        "Rewriting all touched rows without temporary deletion vectors does not support CDF")
+      return getModifiedDFWithMergeProcessor(touchedFiles, cdcEnabled = true)
+    }
+    if (rewriteAllTouchedRows) {
+      // This join carries every row of the touched files, so use the merge-join processor of the
+      // classic merge rather than the projection below.
+      return getModifiedDFWithMergeProcessor(touchedFiles, cdcEnabled = false)
     }
 
     // The join itself selects touched target rows, so this pass can scan the touched files without

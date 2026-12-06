@@ -858,9 +858,11 @@ val SHUFFLE_COMPRESSION_LZ4_CHUNK_SIZE = conf("spark.rapids.shuffle.compression.
 
   val DELTA_LOW_SHUFFLE_MERGE_DEL_VECTOR_BROADCAST_THRESHOLD =
     conf("spark.rapids.sql.delta.lowShuffleMerge.deletionVector.broadcast.threshold")
-      .doc("Currently we need to broadcast deletion vector to all executors to perform low " +
-        "shuffle merge. When we detect the deletion vector broadcast size is larger than this " +
-        "value, we will fallback to normal shuffle merge.")
+      .doc("Low shuffle merge ships temporary deletion vectors for the touched files to the " +
+        "executors that scan them. When their serialized size is larger than this value, " +
+        "Delta Lake 2.4 and tables with change data feed fall back to normal shuffle merge, " +
+        "and Databricks Runtime 17.3 rewrites all rows of the touched files with a shuffle join " +
+        "in the same transaction.")
       .bytesConf(ByteUnit.BYTE)
       .createWithDefault(20 * 1024 * 1024)
 

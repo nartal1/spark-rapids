@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023-2025, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -185,9 +185,9 @@ object RoaringBitmapUDAF extends Aggregator[Long, RoaringBitmapWrapper, RoaringB
   }
 
   override def merge(b1: RoaringBitmapWrapper, b2: RoaringBitmapWrapper): RoaringBitmapWrapper = {
-    val ret = b1.inner.clone()
-    ret.or(b2.inner)
-    RoaringBitmapWrapper(ret)
+    // The buffer is owned by the aggregation, so merge in place instead of copying it per merge.
+    b1.inner.or(b2.inner)
+    b1
   }
 
   override def finish(reduction: RoaringBitmapWrapper): RoaringBitmapWrapper = reduction
