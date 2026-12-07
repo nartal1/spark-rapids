@@ -332,7 +332,8 @@ case class GpuLowShuffleMergeCommand(
     deltaTxn.registerSQLMetrics(spark, metrics)
 
     // This is a best-effort sanity check.
-    if (metrics("numSourceRowsInSecondScan").value >= 0 &&
+    if (mergeExecutor.performedSecondSourceScan &&
+      metrics("numSourceRowsInSecondScan").value >= 0 &&
       metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
       log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
         s"${metrics("numSourceRowsInSecondScan").value} rows in second scan")
@@ -437,6 +438,12 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging wit
   }
 
   def execute(): Seq[FileAction]
+
+  /**
+   * Whether execute() reads the source again and counts its rows in numSourceRowsInSecondScan,
+   * so that the merge can compare that count with numSourceRows.
+   */
+  def performedSecondSourceScan: Boolean = true
 
   override def close(): Unit = {}
 
@@ -550,6 +557,9 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging wit
  * This will currently only optimize for the case when there is a _single_ notMatchedClause.
  */
 class InsertOnlyMergeExecutor(override val context: MergeExecutorContext) extends MergeExecutor {
+  // This single job reads the source once, counting it in numSourceRows.
+  override def performedSecondSourceScan: Boolean = false
+
   override def execute(): Seq[FileAction] = {
     context.cmd.recordMergeOperation(sqlMetricName = "rewriteTimeMs") {
 
@@ -931,6 +941,10 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   }
 
   private lazy val touchedFiles: Map[String, (Roaring64Bitmap, AddFile)] = this.findTouchedFiles()
+
+  // Without touched files or inserts, the write uses no source row, and the optimizer may drop the
+  // source scan from the join with an empty target.
+  override def performedSecondSourceScan: Boolean = touchedFiles.nonEmpty || !hasNoInserts
 
   private def planForFindingTouchedFiles(): DataFrame = {
     // Apply an inner join to find matched rows. With NOT MATCHED BY SOURCE clauses, preserve
@@ -1586,8 +1600,12 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     val sourceRowIdCol = uniqueColumnName(
       GpuMergeIntoCommand.SOURCE_ROW_ID_COL, taken :+ targetRowIdCol)
 
-    var sourceDF = sourcePlanDF.withColumn(
-      sourceRowPresentCol, DFUDFShims.exprToColumn(incrSourceRowCountExpr))
+    // Count the source rows in a filter, not in the marker column. After a left outer or inner
+    // join the marker is not nullable, so the optimizer folds its null checks and prunes it from
+    // the dropped output, and its metric UDF would never run.
+    var sourceDF = sourcePlanDF
+      .filter(DFUDFShims.exprToColumn(incrSourceRowCountExpr))
+      .withColumn(sourceRowPresentCol, lit(true))
     var targetDF = targetPlanDF.withColumn(targetRowPresentCol, lit(true))
     if (hasNonEffectiveDuplicateMatches) {
       targetDF = targetDF.withColumn(targetRowIdCol, monotonically_increasing_id())

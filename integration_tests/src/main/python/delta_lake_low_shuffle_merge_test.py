@@ -462,6 +462,27 @@ _TOUCHED_FILE_REWRITE_MERGES = {
 }
 
 
+def _merge_kind_dest_df(spark):
+    return gen_df(
+        spark,
+        [("a", UniqueLongGen(nullable=False)),
+         ("b", IntegerGen(min_val=-1000000, max_val=1000000, nullable=False, special_cases=[]))])
+
+
+def _merge_kind_src_df(spark, merge_kind):
+    generated = _merge_kind_dest_df(spark)
+    matched = generated.where(f.pmod("a", f.lit(4)) == 2).selectExpr("a", "-b AS b")
+    if merge_kind == "duplicate_delete":
+        # Several source rows match each target row; only an unconditional delete allows it.
+        return matched.unionByName(matched.selectExpr("a", "b + 1 AS b"))
+    inserted = generated.where(f.pmod("a", f.lit(4)) == 3).selectExpr(
+        "a + {} AS a".format(_INSERT_KEY_OFFSET), "b")
+    if merge_kind == "no_match_update":
+        # No source row matches, so the merge touches no target file.
+        return inserted
+    return matched.unionByName(inserted)
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
@@ -479,30 +500,45 @@ def test_delta_low_shuffle_merge_over_deletion_vector_threshold(
     conf = copy_and_update(_delta_merge_conf(reader_type), {
         "spark.rapids.sql.delta.lowShuffleMerge.deletionVector.broadcast.threshold": "0",
         "spark.rapids.sql.test.delta.lowShuffleMerge.failOnFallback": str(not use_cdf).lower()})
-
-    def dest_table_func(spark):
-        return gen_df(
-            spark,
-            [("a", UniqueLongGen(nullable=False)),
-             ("b", IntegerGen(
-                 min_val=-1000000, max_val=1000000, nullable=False, special_cases=[]))])
-
-    def src_table_func(spark):
-        generated = dest_table_func(spark)
-        matched = generated.where(f.pmod("a", f.lit(4)) == 2).selectExpr("a", "-b AS b")
-        if merge_kind == "duplicate_delete":
-            # Several source rows match each target row; only an unconditional delete allows it.
-            return matched.unionByName(matched.selectExpr("a", "b + 1 AS b"))
-        inserted = generated.where(f.pmod("a", f.lit(4)) == 3).selectExpr(
-            "a + {} AS a".format(_INSERT_KEY_OFFSET), "b")
-        return matched.unionByName(inserted)
-
     merge_sql = ("MERGE INTO {dest_table} d USING {src_table} s ON d.a = s.a " +
                  _TOUCHED_FILE_REWRITE_MERGES[merge_kind])
     assert_delta_sql_merge_collect(
         spark_tmp_path, spark_tmp_table_factory,
         use_cdf=use_cdf, enable_deletion_vectors=False,
-        src_table_func=src_table_func, dest_table_func=dest_table_func,
+        src_table_func=lambda spark: _merge_kind_src_df(spark, merge_kind),
+        dest_table_func=_merge_kind_dest_df,
+        merge_sql=merge_sql, compare_logs=False,
+        conf=conf, assert_func=_assert_collect_with_counters)
+
+
+_SOURCE_RECOUNT_MERGES = dict(
+    _TOUCHED_FILE_REWRITE_MERGES,
+    insert_only="WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a, s.b)",
+    no_match_update="WHEN MATCHED THEN UPDATE SET d.b = s.b")
+
+
+# DBR 17.3 AQE can replace a no-match join with its row-based EmptyRelationExec.
+@allow_non_gpu("EmptyRelationExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks_version(17, 3),
+                    reason="DBR 17.3 low shuffle merge source row recount")
+@pytest.mark.parametrize("merge_kind", list(_SOURCE_RECOUNT_MERGES), ids=idfn)
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+@pytest.mark.parametrize("reader_type", ["PERFILE"], ids=idfn)
+def test_delta_low_shuffle_merge_fail_if_source_changed(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf, reader_type):
+    # The write pass counts the source rows again, and with failIfSourceChanged the merge fails if
+    # that count differs from the discovery count. The count is independent of the reader type.
+    conf = copy_and_update(_delta_merge_conf(reader_type), {
+        "spark.databricks.delta.merge.failIfSourceChanged": "true"})
+    merge_sql = ("MERGE INTO {dest_table} d USING {src_table} s ON d.a = s.a " +
+                 _SOURCE_RECOUNT_MERGES[merge_kind])
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=False,
+        src_table_func=lambda spark: _merge_kind_src_df(spark, merge_kind),
+        dest_table_func=_merge_kind_dest_df,
         merge_sql=merge_sql, compare_logs=False,
         conf=conf, assert_func=_assert_collect_with_counters)
 
