@@ -17,8 +17,8 @@
 package com.nvidia.spark.rapids.delta.shims
 
 import com.databricks.sql.transaction.tahoe.RowTracking
-import com.databricks.sql.transaction.tahoe.commands.{MergeIntoCommand, MergeIntoCommandBase,
-  MergeIntoCommandEdge}
+import com.databricks.sql.transaction.tahoe.commands.{DeletionVectorUtils, MergeIntoCommand,
+  MergeIntoCommandBase, MergeIntoCommandEdge}
 import com.databricks.sql.transaction.tahoe.rapids.{GpuDeltaLog, GpuLowShuffleMergeCommand,
   GpuMergeIntoCommand}
 import com.databricks.sql.transaction.tahoe.sources.DeltaSQLConf
@@ -52,8 +52,21 @@ object MergeIntoCommandMetaShim {
     }
   }
 
+  /**
+   * Whether to run the low shuffle merge. It rewrites every touched file and copies the
+   * unmodified rows, so it never writes persistent deletion vectors. When the merge may write
+   * them, the classic merge does less work: it writes only the changed rows and marks the old
+   * row versions in deletion vectors, leaving the unmodified rows in place.
+   */
+  private def useLowShuffleMerge(mergeCmd: MergeIntoCommandBase, conf: RapidsConf): Boolean = {
+    conf.isDeltaLowShuffleMergeEnabled && !(
+      mergeCmd.conf.getConf(DeltaSQLConf.MERGE_USE_PERSISTENT_DELETION_VECTORS) &&
+        DeletionVectorUtils.deletionVectorsWritable(
+          mergeCmd.targetFileIndex.deltaLog.unsafeVolatileSnapshot))
+  }
+
   def convertToGpu(mergeCmd: MergeIntoCommand, conf: RapidsConf): RunnableCommand = {
-    if (conf.isDeltaLowShuffleMergeEnabled) {
+    if (useLowShuffleMerge(mergeCmd, conf)) {
       GpuLowShuffleMergeCommand(
         mergeCmd.source,
         mergeCmd.target,
@@ -85,7 +98,7 @@ object MergeIntoCommandMetaShim {
   }
 
   def convertToGpu(mergeCmd: MergeIntoCommandEdge, conf: RapidsConf): RunnableCommand = {
-    if (conf.isDeltaLowShuffleMergeEnabled) {
+    if (useLowShuffleMerge(mergeCmd, conf)) {
       GpuLowShuffleMergeCommand(
         mergeCmd.source,
         mergeCmd.target,

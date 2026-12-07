@@ -46,7 +46,7 @@ import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.catalyst.catalog.CatalogTable
 import org.apache.spark.sql.catalyst.encoders.{ExpressionEncoder, RowEncoder}
-import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, BasePredicate, CreateNamedStruct, EqualNullSafe, Expression, If, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, PredicateHelper, UnsafeProjection}
+import org.apache.spark.sql.catalyst.expressions.{Alias, And, Attribute, AttributeReference, AttributeSet, BasePredicate, CreateNamedStruct, EqualNullSafe, Expression, If, IsNotNull, IsNull, Literal, NamedExpression, Not, Or, PredicateHelper, UnsafeProjection}
 import org.apache.spark.sql.catalyst.expressions.codegen.GeneratePredicate
 import org.apache.spark.sql.catalyst.plans.logical.{DeltaMergeIntoClause, DeltaMergeIntoMatchedClause, DeltaMergeIntoMatchedDeleteClause, DeltaMergeIntoMatchedUpdateClause, DeltaMergeIntoNotMatchedBySourceClause, DeltaMergeIntoNotMatchedBySourceDeleteClause, DeltaMergeIntoNotMatchedBySourceUpdateClause, DeltaMergeIntoNotMatchedClause, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
@@ -949,7 +949,30 @@ case class GpuMergeIntoCommand(
     val dedupSourceRowIdCol = uniqueColumnName(SOURCE_ROW_ID_COL, taken :+ dedupTargetRowIdCol)
     var sourceDF = sourcePlanDF
         .withColumn(sourceRowPresentCol, makeMetricUpdateUDF("numSourceRowsInSecondScan"))
-    var targetDF = targetPlanDF.withColumn(targetRowPresentCol, lit(true))
+    // When the unmodified rows stay in place (persistent deletion vectors) and there is no CDC,
+    // every target row that is copied or deleted is dropped from the output, so its values are
+    // never used. Only the target columns that the merge condition and the clauses read are
+    // needed then. The processor takes every input column, so Catalyst cannot prune the others
+    // on its own; read only the needed ones, which keeps the rest of the target row out of the
+    // join's shuffle.
+    val droppedTargetRowsNeedNoValues = !writeUnmodifiedRows && !cdcEnabled
+    val prunedTargetPlanDF = if (droppedTargetRowsNeedNoValues) {
+      val clauseExprs = (matchedClauses ++ notMatchedBySourceClauses).flatMap { clause =>
+        clause.condition.toSeq ++ clause.resolvedActions.map(_.expr)
+      }
+      val referenced = (condition +: clauseExprs).map(_.references)
+        .foldLeft(AttributeSet.empty)(_ ++ _) ++ AttributeSet(rowTrackingCols)
+      val targetOutput = targetPlanDF.queryExecution.analyzed.output
+      val needed = targetOutput.filter(referenced.contains)
+      if (needed.size < targetOutput.size) {
+        Dataset.ofRows(spark, Project(needed, targetPlanDF.queryExecution.analyzed))
+      } else {
+        targetPlanDF
+      }
+    } else {
+      targetPlanDF
+    }
+    var targetDF = prunedTargetPlanDF.withColumn(targetRowPresentCol, lit(true))
     if (isDeleteWithDuplicateMatchesAndCdc) {
       targetDF = targetDF.withColumn(dedupTargetRowIdCol, monotonically_increasing_id())
       if (notMatchedClauses.nonEmpty) { // insert clause
@@ -1078,6 +1101,14 @@ case class GpuMergeIntoCommand(
     // carry the name cannot be mistaken for it.
     val rowDroppedColumnIndex = targetOutputCols.size
 
+    // The target values of a row the processor drops. With the target pruned they may not be
+    // readable, and they are never written, so typed nulls stand in for them.
+    val droppedTargetOutputCols: Seq[Expression] = if (droppedTargetRowsNeedNoValues) {
+      targetOutputCols.map(c => Literal(null, c.dataType))
+    } else {
+      targetOutputCols
+    }
+
     if (cdcEnabled) {
       outputRowSchema = outputRowSchema
           .add(ROW_DROPPED_COL, DataTypes.BooleanType)
@@ -1119,7 +1150,7 @@ case class GpuMergeIntoCommand(
     def deleteOutput(incrMetricExpr: Expression): Seq[Seq[Expression]] = {
       // Generate expressions to set the ROW_DELETED_COL = true and CDC_TYPE_COLUMN_NAME =
       // CDC_TYPE_NOT_CDC
-      val mainDataOutput = targetOutputCols :+ TrueLiteral :+ incrMetricExpr :+
+      val mainDataOutput = droppedTargetOutputCols :+ TrueLiteral :+ incrMetricExpr :+
           CDC_TYPE_NOT_CDC_LITERAL
       val exprs = if (cdcEnabled) {
         // For delete we do a no-op copy with ROW_DELETED_COL = false, INCR_ROW_COUNT_COL as a
@@ -1217,11 +1248,11 @@ case class GpuMergeIntoCommand(
         resolveOnJoinedPlan(targetOutputCols :+ FalseLiteral :+ incrNoopCountExpr :+
             CDC_TYPE_NOT_CDC_LITERAL)
       } else {
-        resolveOnJoinedPlan(targetOutputCols :+ TrueLiteral :+ TrueLiteral :+
+        resolveOnJoinedPlan(droppedTargetOutputCols :+ TrueLiteral :+ TrueLiteral :+
             CDC_TYPE_NOT_CDC_LITERAL)
       }
     val deleteRowOutput =
-      resolveOnJoinedPlan(targetOutputCols :+ TrueLiteral :+ TrueLiteral :+
+      resolveOnJoinedPlan(droppedTargetOutputCols :+ TrueLiteral :+ TrueLiteral :+
           CDC_TYPE_NOT_CDC_LITERAL)
     val processorInputPlan = if (materializedValues.isEmpty) {
       joinedPlan

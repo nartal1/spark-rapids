@@ -1429,6 +1429,91 @@ def test_delta_merge_deletion_vector_db173(spark_tmp_path, spark_tmp_table_facto
         merge_sql=merge_sql, compare_logs=False, conf=conf)
 
 
+_PERSISTENT_DV_MERGES = {
+    "update_insert":
+        "WHEN MATCHED THEN UPDATE SET t.a = s.a, t.b = s.b "
+        "WHEN NOT MATCHED THEN INSERT (id, a, b) VALUES (s.id, s.a, s.b)",
+    "update_from_target": "WHEN MATCHED THEN UPDATE SET t.a = t.a + s.a",
+    "conditional_delete":
+        "WHEN MATCHED AND t.b % 2 = 0 THEN DELETE WHEN MATCHED THEN UPDATE SET t.b = s.b",
+    "delete_only": "WHEN MATCHED THEN DELETE",
+    "delete_insert":
+        "WHEN MATCHED THEN DELETE "
+        "WHEN NOT MATCHED THEN INSERT (id, a, b) VALUES (s.id, s.a, s.b)",
+}
+# An UPDATE rewrites the whole target row, so only merges without one can skip target columns.
+_PERSISTENT_DV_MERGES_WITH_UPDATE = {"update_insert", "update_from_target", "conditional_delete"}
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors(),
+                    reason="Delta Lake deletion vector support is required")
+@pytest.mark.parametrize("merge_kind", list(_PERSISTENT_DV_MERGES), ids=idfn)
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+@pytest.mark.parametrize("low_shuffle", [False, True], ids=idfn)
+def test_delta_merge_persistent_dv_prunes_target(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf, low_shuffle):
+    """A MERGE that writes persistent DVs runs the classic GPU merge, even with low shuffle merge
+    enabled, and leaves the unmodified rows in place. Without CDF or an UPDATE clause its join
+    reads only the target columns the merge uses, so the target-only `payload` column must not be
+    scanned."""
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": str(low_shuffle).lower(),
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false"})
+    captured_plans = []
+
+    def assert_with_capture(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+        def check_history(spark):
+            row = spark.sql(f"DESCRIBE HISTORY delta.`{data_path}/GPU`") \
+                .where("operation = 'MERGE'").orderBy("version", ascending=False).first()
+            metrics = row["operationMetrics"]
+            assert int(metrics["numTargetDeletionVectorsAdded"]) > 0, metrics
+            assert int(metrics["numTargetRowsCopied"]) == 0, metrics
+        with_cpu_session(check_history, conf=conf)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=True,
+        src_table_func=lambda spark: spark.range(0, 400, 7).selectExpr(
+            "id", "CAST(id * 3 AS INT) AS a", "CAST(id + 1 AS INT) AS b"),
+        dest_table_func=lambda spark: spark.range(0, 300, 1, 4).selectExpr(
+            "id", "CAST(id AS INT) AS a", "CAST(id AS INT) AS b",
+            "IF(id >= 0, concat('payload-', id), NULL) AS payload"),
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
+                  _PERSISTENT_DV_MERGES[merge_kind],
+        compare_logs=False, conf=conf, assert_func=assert_with_capture)
+
+    join_scans = []
+    for plan in captured_plans:
+        nodes = collect_plan_nodes(plan, include_wrapped=True)
+        if any(node.getClass().getSimpleName() == "GpuRapidsProcessDeltaMergeJoinExec"
+               for node in nodes):
+            join_scans += [node for node in nodes if "Scan" in node.getClass().getSimpleName()]
+    assert join_scans, "the GPU MERGE join was not captured"
+    scanned = set()
+    for node in join_scans:
+        output = node.output().iterator()
+        while output.hasNext():
+            scanned.add(output.next().name())
+    # CDF writes the pre-image of updated and deleted rows, and an UPDATE writes the whole new row.
+    needs_full_row = use_cdf or merge_kind in _PERSISTENT_DV_MERGES_WITH_UPDATE
+    assert ("payload" in scanned) == needs_full_row, scanned
+
+
 # DBR can scan Delta table-state AddFiles through this CPU metadata operator.
 @allow_non_gpu("ColumnarToRowExec", "ExternalRDDScanExec", *delta_meta_allow)
 @delta_lake
