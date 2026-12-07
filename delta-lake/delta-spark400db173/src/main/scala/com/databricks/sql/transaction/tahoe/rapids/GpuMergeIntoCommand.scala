@@ -433,11 +433,18 @@ case class GpuMergeIntoCommand(
           notMatchedClauses,
           isSingleInsertOnly)
 
+        // Whether the write reads the source again, counting it in numSourceRowsInSecondScan.
+        var performedSecondSourceScan = true
         val deltaActions = {
           if (isSingleInsertOnly && spark.conf.get(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED)) {
+            // This single job reads the source once, counting it in numSourceRows.
+            performedSecondSourceScan = false
             writeInsertsOnlyWhenNoMatchedClauses(spark, deltaTxn)
           } else {
             val filesToRewrite = findTouchedFiles(spark, deltaTxn)
+            // Without touched files or inserts, the write uses no source row, and AQE may drop
+            // the source scan from the join with the empty target.
+            performedSecondSourceScan = filesToRewrite.nonEmpty || !hasNoInserts
             val newWrittenFiles = withStatusCode("DELTA", "Writing merged data") {
               writeAllChanges(spark, deltaTxn, filesToRewrite)
             }
@@ -450,7 +457,8 @@ case class GpuMergeIntoCommand(
         deltaTxn.registerSQLMetrics(spark, metrics)
 
         // This is a best-effort sanity check.
-        if (metrics("numSourceRowsInSecondScan").value >= 0 &&
+        if (performedSecondSourceScan &&
+            metrics("numSourceRowsInSecondScan").value >= 0 &&
             metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
           log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
               s"${metrics("numSourceRowsInSecondScan").value} rows in second scan")

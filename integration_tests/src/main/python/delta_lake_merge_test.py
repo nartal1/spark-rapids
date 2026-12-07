@@ -709,6 +709,49 @@ def test_delta_merge_standard_upsert_db173_smoke(spark_tmp_path, spark_tmp_table
         conf=delta_merge_enabled_conf)
 
 
+_FAIL_IF_SOURCE_CHANGED_MERGES = {
+    "upsert": ("WHEN MATCHED THEN UPDATE SET d.b = s.b "
+               "WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a, s.b)"),
+    "update_only": "WHEN MATCHED THEN UPDATE SET d.b = s.b",
+    "insert_only": "WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a, s.b)",
+}
+
+
+@allow_non_gpu("EmptyRelationExec", *delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Second source row count of the Databricks 17.3+ GPU MERGE")
+@pytest.mark.parametrize("merge_kind", list(_FAIL_IF_SOURCE_CHANGED_MERGES), ids=idfn)
+@pytest.mark.parametrize("source_matches", [True, False], ids=idfn)
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+@pytest.mark.parametrize("aqe_enabled", [False, True], ids=idfn)
+def test_delta_merge_fail_if_source_changed(spark_tmp_path, spark_tmp_table_factory, merge_kind,
+                                            source_matches, use_cdf, aqe_enabled):
+    # With failIfSourceChanged, a merge fails when the source row count of its write pass differs
+    # from that of its first pass. Insert-only merges, and merges which touch no file and insert
+    # nothing, read the source once and must not compare the counts. With AQE, the write pass of
+    # a merge that touches no file and inserts nothing does not read the source at all.
+    def dest_table_func(spark):
+        return spark.createDataFrame([(a, a) for a in range(0, 200)], "a INT, b INT")
+
+    def src_table_func(spark):
+        first_key = 0 if source_matches else 200
+        return spark.createDataFrame([(a, -a) for a in range(first_key, 300, 3)], "a INT, b INT")
+
+    conf = copy_and_update(delta_merge_enabled_conf,
+                           {"spark.databricks.delta.merge.failIfSourceChanged": "true",
+                            "spark.sql.adaptive.enabled": str(aqe_enabled).lower()})
+    merge_sql = ("MERGE INTO {dest_table} d USING {src_table} s ON d.a = s.a " +
+                 _FAIL_IF_SOURCE_CHANGED_MERGES[merge_kind])
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=False,
+        src_table_func=src_table_func, dest_table_func=dest_table_func,
+        merge_sql=merge_sql, compare_logs=False, conf=conf,
+        expect_write=source_matches or merge_kind != "update_only")
+
+
 @allow_non_gpu(*delta_meta_allow)
 @delta_lake
 @ignore_order
