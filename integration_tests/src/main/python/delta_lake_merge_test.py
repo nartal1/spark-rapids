@@ -21,7 +21,8 @@ from delta_lake_merge_common import *
 from marks import *
 from pyspark.sql.types import *
 from spark_session import (is_before_spark_320, is_databricks_runtime, spark_version,
-                           supports_delta_lake_deletion_vectors, is_before_spark_353,
+                           supports_delta_lake_deletion_vectors, is_before_spark_350,
+                           is_before_spark_353,
                            is_spark_400_or_later, is_databricks143,
                            is_databricks173_or_later, is_spark_41x,
                            supports_delta_lake_row_tracking)
@@ -717,11 +718,19 @@ _FAIL_IF_SOURCE_CHANGED_MERGES = {
 }
 
 
+def _is_delta_lake_2x():
+    # Open source Delta Lake 2.x runs on Spark 3.3 and 3.4.
+    return not is_databricks_runtime() and is_before_spark_350()
+
+
+# Retries of the GPU write must not count the source rows again.
+@inject_oom
 @allow_non_gpu("EmptyRelationExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_databricks173_or_later(),
-                    reason="Second source row count of the Databricks 17.3+ GPU MERGE")
+@pytest.mark.skipif(not (is_databricks173_or_later() or _is_delta_lake_2x()),
+                    reason="Second source row count of the GPU MERGE for Delta Lake 2.x and "
+                           "Databricks 17.3+")
 @pytest.mark.parametrize("merge_kind", list(_FAIL_IF_SOURCE_CHANGED_MERGES), ids=idfn)
 @pytest.mark.parametrize("source_matches", [True, False], ids=idfn)
 @pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
@@ -731,7 +740,7 @@ def test_delta_merge_fail_if_source_changed(spark_tmp_path, spark_tmp_table_fact
     # With failIfSourceChanged, a merge fails when the source row count of its write pass differs
     # from that of its first pass. Insert-only merges, and merges which touch no file and insert
     # nothing, read the source once and must not compare the counts. With AQE, the write pass of
-    # a merge that touches no file and inserts nothing does not read the source at all.
+    # a merge that touches no file and inserts nothing may not read the source at all.
     def dest_table_func(spark):
         return spark.createDataFrame([(a, a) for a in range(0, 200)], "a INT, b INT")
 
@@ -744,6 +753,15 @@ def test_delta_merge_fail_if_source_changed(spark_tmp_path, spark_tmp_table_fact
                             "spark.sql.adaptive.enabled": str(aqe_enabled).lower()})
     merge_sql = ("MERGE INTO {dest_table} d USING {src_table} s ON d.a = s.a " +
                  _FAIL_IF_SOURCE_CHANGED_MERGES[merge_kind])
+    if merge_kind == "insert_only" and _is_delta_lake_2x():
+        # Delta Lake 2.x compares the counts of insert-only merges too, so the CPU MERGE fails as
+        # well. Neither MERGE commits, so both can run against the same table.
+        def check_both_fail(data_path, do_merge):
+            assert_gpu_and_cpu_error(lambda spark: do_merge(spark, data_path + "/CPU"), conf,
+                                     "source dataset is not deterministic")
+        delta_sql_merge_test(spark_tmp_path, spark_tmp_table_factory, use_cdf, False,
+                             src_table_func, dest_table_func, merge_sql, check_both_fail)
+        return
     assert_delta_sql_merge_collect(
         spark_tmp_path, spark_tmp_table_factory,
         use_cdf=use_cdf, enable_deletion_vectors=False,

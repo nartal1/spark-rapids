@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2023, NVIDIA CORPORATION.
+ * Copyright (c) 2023-2026, NVIDIA CORPORATION.
  *
  * This file was derived from MergeIntoCommand.scala
  * in the Delta Lake project at https://github.com/delta-io/delta.
@@ -342,11 +342,18 @@ case class GpuMergeIntoCommand(
             isOverwriteMode = false, rearrangeOnly = false)
         }
 
+        // Whether the write reads the source again, counting it in numSourceRowsInSecondScan.
+        // Insert-only merges read the source once, but Delta Lake 2.x compares the counts for
+        // them too, so they keep the comparison.
+        var performedSecondSourceScan = true
         val deltaActions = {
           if (isSingleInsertOnly && spark.conf.get(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED)) {
             writeInsertsOnlyWhenNoMatchedClauses(spark, deltaTxn)
           } else {
             val filesToRewrite = findTouchedFiles(spark, deltaTxn)
+            // Without touched files or inserts, the write uses no source row, and AQE may drop
+            // the source scan from the join with the empty target.
+            performedSecondSourceScan = filesToRewrite.nonEmpty || notMatchedClauses.nonEmpty
             val newWrittenFiles = withStatusCode("DELTA", "Writing merged data") {
               writeAllChanges(spark, deltaTxn, filesToRewrite)
             }
@@ -359,7 +366,8 @@ case class GpuMergeIntoCommand(
         deltaTxn.registerSQLMetrics(spark, metrics)
 
         // This is a best-effort sanity check.
-        if (metrics("numSourceRowsInSecondScan").value >= 0 &&
+        if (performedSecondSourceScan &&
+            metrics("numSourceRowsInSecondScan").value >= 0 &&
             metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
           log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
               s"${metrics("numSourceRowsInSecondScan").value} rows in second scan")
