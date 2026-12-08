@@ -516,15 +516,25 @@ _SOURCE_RECOUNT_MERGES = dict(
     insert_only="WHEN NOT MATCHED THEN INSERT (a, b) VALUES (s.a, s.b)",
     no_match_update="WHEN MATCHED THEN UPDATE SET d.b = s.b")
 
+# Delta Lake 2.4 runs NOT MATCHED BY SOURCE clauses on the CPU.
+_SOURCE_RECOUNT_MERGE_KINDS = [
+    pytest.param(kind, marks=pytest.mark.skipif(
+        kind == "not_matched_by_source" and not is_databricks_runtime(),
+        reason="NOT MATCHED BY SOURCE is not supported on the GPU with Delta Lake 2.4"))
+    for kind in _SOURCE_RECOUNT_MERGES]
+
 
 # DBR 17.3 AQE can replace a no-match join with its row-based EmptyRelationExec.
 @allow_non_gpu("EmptyRelationExec", *delta_meta_allow)
 @delta_lake
 @ignore_order
-@pytest.mark.skipif(not is_databricks_version(17, 3),
-                    reason="DBR 17.3 low shuffle merge source row recount")
-@pytest.mark.parametrize("merge_kind", list(_SOURCE_RECOUNT_MERGES), ids=idfn)
-@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+@pytest.mark.skipif(not supports_delta_low_shuffle_merge(),
+                    reason="Low Shuffle Merge requires Delta Lake 2.4 or DBR 17.3")
+@pytest.mark.parametrize("merge_kind", _SOURCE_RECOUNT_MERGE_KINDS, ids=idfn)
+# Only the CDF mismatch raises an AssertionError. A source count mismatch still fails the test.
+@pytest.mark.parametrize("use_cdf", [False, pytest.param(True, marks=pytest.mark.xfail(
+    not is_databricks_version(17, 3), raises=AssertionError,
+    reason="https://github.com/NVIDIA/spark-rapids/issues/13552"))], ids=idfn)
 @pytest.mark.parametrize("reader_type", ["PERFILE"], ids=idfn)
 def test_delta_low_shuffle_merge_fail_if_source_changed(
         spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf, reader_type):
@@ -534,6 +544,16 @@ def test_delta_low_shuffle_merge_fail_if_source_changed(
         "spark.databricks.delta.merge.failIfSourceChanged": "true"})
     merge_sql = ("MERGE INTO {dest_table} d USING {src_table} s ON d.a = s.a " +
                  _SOURCE_RECOUNT_MERGES[merge_kind])
+    if merge_kind == "insert_only" and not is_databricks_runtime():
+        # Delta Lake 2.4 compares the counts of insert-only merges too, so the CPU MERGE fails as
+        # well. Neither MERGE commits, so both can run against the same table.
+        def check_both_fail(data_path, do_merge):
+            assert_gpu_and_cpu_error(lambda spark: do_merge(spark, data_path + "/CPU"), conf,
+                                     "source dataset is not deterministic")
+        delta_sql_merge_test(spark_tmp_path, spark_tmp_table_factory, use_cdf, False,
+                             lambda spark: _merge_kind_src_df(spark, merge_kind),
+                             _merge_kind_dest_df, merge_sql, check_both_fail)
+        return
     assert_delta_sql_merge_collect(
         spark_tmp_path, spark_tmp_table_factory,
         use_cdf=use_cdf, enable_deletion_vectors=False,

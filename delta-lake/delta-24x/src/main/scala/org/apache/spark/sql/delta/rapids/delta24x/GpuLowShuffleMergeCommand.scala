@@ -219,7 +219,8 @@ case class GpuLowShuffleMergeCommand(
     deltaTxn.registerSQLMetrics(spark, metrics)
 
     // This is a best-effort sanity check.
-    if (metrics("numSourceRowsInSecondScan").value >= 0 &&
+    if (mergeExecutor.performedSecondSourceScan &&
+      metrics("numSourceRowsInSecondScan").value >= 0 &&
       metrics("numSourceRows").value != metrics("numSourceRowsInSecondScan").value) {
       log.warn(s"Merge source has ${metrics("numSourceRows").value} rows in initial scan but " +
         s"${metrics("numSourceRowsInSecondScan").value} rows in second scan")
@@ -319,6 +320,13 @@ trait MergeExecutor extends AnalysisHelper with PredicateHelper with Logging {
   }
 
   def execute(): Seq[FileAction]
+
+  /**
+   * Whether execute() reads the source again and counts its rows in numSourceRowsInSecondScan,
+   * so that the merge can compare that count with numSourceRows. Insert-only merges read the
+   * source once, but Delta Lake 2.4 compares the counts for them too, so they keep the default.
+   */
+  def performedSecondSourceScan: Boolean = true
 
   protected def targetOutputCols: Seq[NamedExpression] = {
     context.deltaTxn.metadata.schema.map { col =>
@@ -698,6 +706,10 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
 
   private lazy val touchedFiles: Map[String, (Roaring64Bitmap, AddFile)] = this.findTouchedFiles()
 
+  // Without touched files or inserts, the write uses no source row, and the optimizer or AQE may
+  // drop the source scan from the join with the empty target.
+  override def performedSecondSourceScan: Boolean = touchedFiles.nonEmpty || !hasNoInserts
+
   private def planForFindingTouchedFiles(): DataFrame = {
 
     // Apply inner join to between source and target using the merge condition to find matches
@@ -911,9 +923,12 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
    * 4. Target rows which are deleted
    */
   private def getModifiedDF(touchedFiles: Map[String, (Roaring64Bitmap, AddFile)]): DataFrame = {
-    // The write pass updates numSourceRowsInSecondScan, not the discovery counter.
+    // The write pass updates numSourceRowsInSecondScan, not the discovery counter. Count the
+    // source rows in a filter, not in the marker column. The marker only feeds an output column
+    // that the write drops, so the optimizer prunes it, and its metric UDF would never run.
     val sourceDF = Dataset.ofRows(context.spark, context.cmd.source)
-      .withColumn(SOURCE_ROW_PRESENT_COL, new Column(incrSourceRowCountExpr))
+      .filter(new Column(incrSourceRowCountExpr))
+      .withColumn(SOURCE_ROW_PRESENT_COL, lit(true))
 
     val targetDF = getTouchedTargetDF(touchedFiles)
 
