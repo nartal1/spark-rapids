@@ -1009,6 +1009,15 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
       .checkValue(v => v > 0, "The number of files in flight must be greater than 0.")
       .createWithDefault(8)
 
+  val DELTA_MERGE_DISCOVERY_DELETION_VECTORS =
+    conf("spark.cudf.sql.delta.merge.discoveryDeletionVectors.enabled")
+      .doc("When a Databricks MERGE without NOT MATCHED BY SOURCE clauses writes persistent " +
+        "deletion vectors, build them in the join that finds the touched files instead of " +
+        "joining the source with the touched files again after writing the changed rows.")
+      .internal()
+      .booleanConf
+      .createWithDefault(true)
+
   val ENABLE_ICEBERG = conf("spark.cudf.sql.format.iceberg.enabled")
     .doc("When set to false disables all Iceberg acceleration")
     .booleanConf

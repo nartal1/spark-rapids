@@ -29,7 +29,7 @@ import scala.collection.mutable
 
 import com.databricks.sql.transaction.tahoe._
 import com.databricks.sql.transaction.tahoe.actions.{AddCDCFile, AddFile, FileAction}
-import com.databricks.sql.transaction.tahoe.commands.{DeletionVectorUtils, DeltaCommand}
+import com.databricks.sql.transaction.tahoe.commands.{DeletionVectorUtils, DeltaCommand, TouchedFileWithDV}
 import com.databricks.sql.transaction.tahoe.commands.merge.MergeIntoMaterializeSource
 import com.databricks.sql.transaction.tahoe.files.{TahoeBatchFileIndex, TahoeFileIndex}
 import com.databricks.sql.transaction.tahoe.schema.ImplicitMetadataOperation
@@ -41,6 +41,7 @@ import com.nvidia.spark.rapids.delta._
 import com.nvidia.spark.rapids.delta.shims.UpdateCommandShims
 
 import org.apache.spark.SparkContext
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
@@ -59,6 +60,7 @@ import org.apache.spark.sql.expressions.Window
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.nvidia.DFUDFShims
 import org.apache.spark.sql.types.{DataType, DataTypes, LongType, NullType, StringType, StructField, StructType}
+import org.apache.spark.storage.StorageLevel
 
 case class GpuMergeDataSizes(
     @JsonDeserialize(contentAs = classOf[java.lang.Long])
@@ -317,6 +319,10 @@ case class GpuMergeIntoCommand(
       matchedClauses.map(_.condition.getOrElse(Literal.TrueLiteral)).reduce((a, b) => Or(a, b))
     }
 
+  // Set by findTouchedFiles when it built the persistent deletion vectors (see
+  // joinToFindTouchedRows); writeDVs writes them and releases them.
+  @transient private var discoveryDeletionVectors: Option[DiscoveryDeletionVectors] = None
+
   // Set by findTouchedFiles when some target rows match several source rows on the ON condition
   // of which at most one takes a WHEN MATCHED action; writeAllChanges then keeps one pair per row.
   private var hasNonEffectiveDuplicateMatches: Boolean = false
@@ -449,8 +455,9 @@ case class GpuMergeIntoCommand(
           if (isSingleInsertOnly && spark.conf.get(DeltaSQLConf.MERGE_INSERT_ONLY_ENABLED)) {
             writeInsertsOnlyWhenNoMatchedClauses(spark, deltaTxn)
           } else {
-            val filesToRewrite = findTouchedFiles(spark, deltaTxn)
             val shouldWriteDVs = shouldWritePersistentDeletionVectors(deltaTxn)
+            val filesToRewrite = findTouchedFiles(
+              spark, deltaTxn, buildDeletionVectorsInDiscovery(shouldWriteDVs))
             val newWrittenFiles = withStatusCode("DELTA", "Writing merged data") {
               writeAllChanges(
                 spark, deltaTxn, filesToRewrite, writeUnmodifiedRows = !shouldWriteDVs)
@@ -509,11 +516,21 @@ case class GpuMergeIntoCommand(
 
   override def run(spark: SparkSession): Seq[Row] = {
     val (materializeSource, _) = shouldMaterializeSource(spark, source, isSingleInsertOnly)
-    if (materializeSource) {
-      runWithMaterializedSourceLostRetries(spark, targetDeltaLog, metrics, runMerge)
-    } else {
-      runMerge(spark)
+    try {
+      if (materializeSource) {
+        runWithMaterializedSourceLostRetries(spark, targetDeltaLog, metrics, mergeOnce)
+      } else {
+        mergeOnce(spark)
+      }
+    } finally {
+      releaseDiscoveryDeletionVectors()
     }
+  }
+
+  /** One attempt of the merge; a retry must not use the deletion vectors of an earlier one. */
+  private def mergeOnce(spark: SparkSession): Seq[Row] = {
+    releaseDiscoveryDeletionVectors()
+    runMerge(spark)
   }
 
   /**
@@ -521,19 +538,16 @@ case class GpuMergeIntoCommand(
    * implemented as an inner-join between the source query/table and the target table using
    * the merge condition. When there are NOT MATCHED BY SOURCE clauses a right outer join is used
    * instead so that target rows without a source match are also collected.
+   *
+   * With `buildDeletionVectors`, the join also builds the deletion vectors of the target rows
+   * that a WHEN MATCHED clause modifies, for `writeDVs` to persist (see
+   * `joinToFindTouchedRows`).
    */
   private def findTouchedFiles(
       spark: SparkSession,
-      deltaTxn: OptimisticTransaction
+      deltaTxn: OptimisticTransaction,
+      buildDeletionVectors: Boolean
   ): Seq[AddFile] = recordMergeOperation(sqlMetricName = "scanTimeMs") {
-
-    // Accumulator to collect all the distinct touched files
-    val touchedFilesAccum = new SetAccumulator[String]()
-    spark.sparkContext.register(touchedFilesAccum, TOUCHED_FILES_ACCUM_NAME)
-
-    // UDFs to records touched files names and add them to the accumulator
-    val recordTouchedFileName = udf(new GpuDeltaRecordTouchedFileNameUDF(touchedFilesAccum))
-        .asNondeterministic()
 
     // Prune non-matching files if we don't need to collect them for NOT MATCHED BY SOURCE clauses.
     val dataSkippedFiles =
@@ -549,6 +563,54 @@ case class GpuMergeIntoCommand(
     val incrSourceRowCountCol = makeMetricUpdateUDF("numSourceRows")
     val sourceDF = getMergeSource.df
         .filter(incrSourceRowCountCol)
+
+    val (touchedAddFiles, targetDF) = if (buildDeletionVectors) {
+      joinToFindTouchedRows(spark, deltaTxn, sourceDF, dataSkippedFiles)
+    } else {
+      joinToFindTouchedFiles(spark, deltaTxn, sourceDF, dataSkippedFiles)
+    }
+
+    // When the target table is empty, and the optimizer optimized away the join entirely
+    // numSourceRows will be incorrectly 0. We need to scan the source table once to get the correct
+    // metric here.
+    if (metrics("numSourceRows").value == 0 &&
+        (dataSkippedFiles.isEmpty || targetDF.take(1).isEmpty)) {
+      val numSourceRows = sourceDF.count()
+      metrics("numSourceRows").set(numSourceRows)
+    }
+
+    // Update metrics
+    metrics("numTargetFilesBeforeSkipping") += deltaTxn.snapshot.numOfFiles
+    metrics("numTargetBytesBeforeSkipping") += deltaTxn.snapshot.sizeInBytes
+    val (afterSkippingBytes, afterSkippingPartitions) =
+      totalBytesAndDistinctPartitionValues(dataSkippedFiles)
+    metrics("numTargetFilesAfterSkipping") += dataSkippedFiles.size
+    metrics("numTargetBytesAfterSkipping") += afterSkippingBytes
+    metrics("numTargetPartitionsAfterSkipping") += afterSkippingPartitions
+    val (removedBytes, removedPartitions) = totalBytesAndDistinctPartitionValues(touchedAddFiles)
+    metrics("numTargetFilesRemoved") += touchedAddFiles.size
+    metrics("numTargetBytesRemoved") += removedBytes
+    metrics("numTargetPartitionsRemovedFrom") += removedPartitions
+    touchedAddFiles
+  }
+
+  /**
+   * The join of `findTouchedFiles` without deletion vectors: returns the touched files and the
+   * target DataFrame it joined.
+   */
+  private def joinToFindTouchedFiles(
+      spark: SparkSession,
+      deltaTxn: OptimisticTransaction,
+      sourceDF: DataFrame,
+      dataSkippedFiles: Seq[AddFile]): (Seq[AddFile], DataFrame) = {
+
+    // Accumulator to collect all the distinct touched files
+    val touchedFilesAccum = new SetAccumulator[String]()
+    spark.sparkContext.register(touchedFilesAccum, TOUCHED_FILES_ACCUM_NAME)
+
+    // UDFs to records touched files names and add them to the accumulator
+    val recordTouchedFileName = udf(new GpuDeltaRecordTouchedFileNameUDF(touchedFilesAccum))
+        .asNondeterministic()
 
     // Join the source and target table using the merge condition to find touched files. An inner
     // join collects all candidate files for MATCHED clauses, a right outer join also includes
@@ -597,8 +659,25 @@ case class GpuMergeIntoCommand(
     val multipleMatchCount = multipleMatchRow.getLong(0)
     val multipleMatchSum = multipleMatchRow.getLong(1)
     hasNonEffectiveDuplicateMatches = multipleMatchRow.getLong(2) > 0
+    checkMultipleMatches(spark, duplicateCount = multipleMatchSum - multipleMatchCount)
 
-    val hasMultipleMatches = multipleMatchCount > 0
+    // Get the AddFiles using the touched file names.
+    val touchedFileNames = touchedFilesAccum.value.iterator().asScala.toSeq
+    logTrace(s"findTouchedFiles: matched files:\n\t${touchedFileNames.mkString("\n\t")}")
+
+    val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, dataSkippedFiles)
+    val touchedAddFiles = touchedFileNames.map(f =>
+      getTouchedFile(targetDeltaLog.dataPath, f, nameToAddFileMap))
+    (touchedAddFiles, targetDF)
+  }
+
+  /**
+   * Fails the MERGE when a target row matches several source rows that take a WHEN MATCHED action,
+   * unless the only clause is an unconditional delete. `duplicateCount` is, over the target rows
+   * with effective matches, the number of effective matches minus one, summed.
+   */
+  private def checkMultipleMatches(spark: SparkSession, duplicateCount: Long): Unit = {
+    val hasMultipleMatches = duplicateCount > 0
 
     // Throw error if multiple matches are ambiguous or cannot be computed correctly.
     val canBeComputedUnambiguously = {
@@ -621,40 +700,104 @@ case class GpuMergeIntoCommand(
       // because we count matches after the join and not just the target rows.
       // We have to compensate for this by subtracting the duplicates later,
       // so we need to record them here.
-      val duplicateCount = multipleMatchSum - multipleMatchCount
       multipleMatchDeleteOnlyOvercount = Some(duplicateCount)
     }
+  }
 
-    // Get the AddFiles using the touched file names.
-    val touchedFileNames = touchedFilesAccum.value.iterator().asScala.toSeq
-    logTrace(s"findTouchedFiles: matched files:\n\t${touchedFileNames.mkString("\n\t")}")
+  /**
+   * Whether `findTouchedFiles` builds the persistent deletion vectors. Without NOT MATCHED BY
+   * SOURCE clauses the discovery join is an inner join, so every target row that a WHEN MATCHED
+   * clause updates or deletes is in one of its pairs: exactly the rows `writeDVs` marks. Building
+   * the DVs there saves joining the source with every row of the touched files a second time.
+   */
+  private def buildDeletionVectorsInDiscovery(shouldWriteDVs: Boolean): Boolean =
+    shouldWriteDVs && matchedClauses.nonEmpty && notMatchedBySourceClauses.isEmpty &&
+      rapidsConf.isDeltaMergeDiscoveryDeletionVectorsEnabled
 
+  /**
+   * The join of `findTouchedFiles` that also builds the deletion vectors. Instead of a row ID and
+   * the file path, each target row carries its file's ID and its physical row index, which
+   * identify it as exactly; the file path is replaced by its ID before the join's shuffle.
+   *
+   * Each joined pair yields (file ID, row index, whether it takes a WHEN MATCHED action). Per file,
+   * the pair counts and the bitmaps of the matched and the effectively matched rows give the
+   * multiple-match checks (duplicates are pairs minus distinct rows, as in the low shuffle merge),
+   * and the effective rows' bitmap is the file's new deletion vector. For an inner join a pair
+   * satisfies the merge condition, so it is effective exactly when `writeDVs` would mark its row.
+   * The bitmaps stay on the executors until `writeDVs` persists them.
+   */
+  private def joinToFindTouchedRows(
+      spark: SparkSession,
+      deltaTxn: OptimisticTransaction,
+      sourceDF: DataFrame,
+      dataSkippedFiles: Seq[AddFile]): (Seq[AddFile], DataFrame) = {
+    require(notMatchedBySourceClauses.isEmpty,
+      "Discovery builds deletion vectors only for an inner join")
     val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, dataSkippedFiles)
-    val touchedAddFiles = touchedFileNames.map(f =>
-      getTouchedFile(targetDeltaLog.dataPath, f, nameToAddFileMap))
+    val files = GpuDeletionVectorBitmapGenerator.candidateFiles(
+      nameToAddFileMap, DeletionVectorUtils.deletionVectorsReadable(deltaTxn.snapshot))
+    val fileIndex = new TahoeBatchFileIndex(
+      spark, "merge", dataSkippedFiles, deltaTxn.deltaLog, deltaTxn.deltaLog.dataPath,
+      deltaTxn.snapshot)
+    val sourceNames = sourceDF.queryExecution.analyzed.output.map(_.name)
+    val targetScan = DMLWithDeletionVectorsHelperShims.createTargetDfForGpuScanningForMatches(
+      spark, target, fileIndex, sourceNames)
+    val takenNames = sourceNames ++ targetScan.dataFrame.columns.toSeq
+    val lookupPathCol = uniqueColumnName(FILE_NAME_COL, takenNames)
+    val fileIdCol = uniqueColumnName(FILE_ID_COL, takenNames :+ lookupPathCol)
+    val fileIds = GpuDeletionVectorBitmapGenerator.fileIdLookup(
+      spark, files, lookupPathCol, fileIdCol)
+    // Look the file ID up next to the scan, so the path does not reach the join's shuffle.
+    val targetColumns = targetScan.dataFrameWithoutFilePath.queryExecution.analyzed.output
+        .map(DFUDFShims.exprToColumn(_)) :+ col(fileIdCol)
+    val targetDF = targetScan.dataFrame
+        .join(broadcast(fileIds), targetScan.filePathColumn === col(lookupPathCol), "left_outer")
+        .select(targetColumns: _*)
+    val joinedRows = sourceDF.join(targetDF, DFUDFShims.exprToColumn(condition), "inner")
+        .select(
+          col(fileIdCol),
+          targetScan.rowIndexColumn,
+          when(DFUDFShims.exprToColumn(effectiveMatchPredicate), lit(true)).otherwise(lit(false)))
 
-    // When the target table is empty, and the optimizer optimized away the join entirely
-    // numSourceRows will be incorrectly 0. We need to scan the source table once to get the correct
-    // metric here.
-    if (metrics("numSourceRows").value == 0 &&
-        (dataSkippedFiles.isEmpty || targetDF.take(1).isEmpty)) {
-      val numSourceRows = sourceDF.count()
-      metrics("numSourceRows").set(numSourceRows)
+    val queryExecution = joinedRows.queryExecution
+    val (matches, fileMatches) = SQLExecution.withNewExecutionId(
+      queryExecution, Some("MERGE touched files and deletion vectors")) {
+      val matches = GpuDeletionVectorBitmapGenerator.buildMergeFileMatches(
+        spark, queryExecution.toRdd, files)
+      // The bitmaps wait on the executors until the changed rows are written.
+      matches.persist(StorageLevel.MEMORY_AND_DISK)
+      val fileMatches = try {
+        matches.map(m => (m.fileId, m.matchedPairs, m.effectivePairs, m.matchedRows,
+          m.effectiveRows)).collect()
+      } catch {
+        case t: Throwable =>
+          matches.unpersist(blocking = false)
+          throw t
+      }
+      (matches, fileMatches)
     }
+    discoveryDeletionVectors = Some(DiscoveryDeletionVectors(matches, files, nameToAddFileMap))
 
-    // Update metrics
-    metrics("numTargetFilesBeforeSkipping") += deltaTxn.snapshot.numOfFiles
-    metrics("numTargetBytesBeforeSkipping") += deltaTxn.snapshot.sizeInBytes
-    val (afterSkippingBytes, afterSkippingPartitions) =
-      totalBytesAndDistinctPartitionValues(dataSkippedFiles)
-    metrics("numTargetFilesAfterSkipping") += dataSkippedFiles.size
-    metrics("numTargetBytesAfterSkipping") += afterSkippingBytes
-    metrics("numTargetPartitionsAfterSkipping") += afterSkippingPartitions
-    val (removedBytes, removedPartitions) = totalBytesAndDistinctPartitionValues(touchedAddFiles)
-    metrics("numTargetFilesRemoved") += touchedAddFiles.size
-    metrics("numTargetBytesRemoved") += removedBytes
-    metrics("numTargetPartitionsRemovedFrom") += removedPartitions
-    touchedAddFiles
+    val matchedPairs = fileMatches.map(_._2).sum
+    val effectivePairs = fileMatches.map(_._3).sum
+    val matchedRows = fileMatches.map(_._4).sum
+    val effectiveRows = fileMatches.map(_._5).sum
+    val effectiveDuplicates = effectivePairs - effectiveRows
+    hasNonEffectiveDuplicateMatches = matchedPairs - matchedRows > effectiveDuplicates
+    checkMultipleMatches(spark, effectiveDuplicates)
+
+    val touchedAddFiles = fileMatches.filter(_._2 > 0).map(m => nameToAddFileMap(files.paths(m._1)))
+        .toSeq
+    logTrace(s"findTouchedFiles: matched files:\n\t${touchedAddFiles.map(_.path)
+        .mkString("\n\t")}")
+    // The empty-target check needs only the target rows, not the GPU row index.
+    (touchedAddFiles, Dataset.ofRows(spark, buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles)))
+  }
+
+  /** Unpersists the deletion vectors that discovery built, if any. */
+  private def releaseDiscoveryDeletionVectors(): Unit = {
+    discoveryDeletionVectors.foreach(_.matches.unpersist(blocking = false))
+    discoveryDeletionVectors = None
   }
 
   /**
@@ -732,34 +875,22 @@ case class GpuMergeIntoCommand(
       spark: SparkSession,
       deltaTxn: OptimisticTransaction,
       filesToRewrite: Seq[AddFile]): Seq[FileAction] = {
+    val discovered = discoveryDeletionVectors
     if (filesToRewrite.isEmpty) {
+      releaseDiscoveryDeletionVectors()
       Nil
     } else {
-      val fileIndex = new TahoeBatchFileIndex(
-        spark, "merge", filesToRewrite, deltaTxn.deltaLog,
-        deltaTxn.deltaLog.dataPath, deltaTxn.snapshot)
-      val sourceDf = getMergeSource.df
-      val targetNames = target.output.map(_.name)
-      val sourceRowPresentCol = uniqueColumnName(
-        SOURCE_ROW_PRESENT_COL, sourceDf.queryExecution.analyzed.output.map(_.name) ++ targetNames)
-      val sourceWithMarker = sourceDf.withColumn(sourceRowPresentCol, lit(true))
-      val targetScan = DMLWithDeletionVectorsHelperShims.createTargetDfForGpuScanningForMatches(
-        spark,
-        target,
-        fileIndex,
-        sourceWithMarker.queryExecution.analyzed.output.map(_.name))
-      val joinType = if (notMatchedBySourceClauses.isEmpty) "inner" else "rightOuter"
-      val joinedDf = sourceWithMarker.join(
-        targetScan.dataFrame, DFUDFShims.exprToColumn(condition), joinType)
-      val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, filesToRewrite)
-      val touchedFiles = GpuDeletionVectorBitmapGenerator.findTouchedFiles(
-        spark,
-        deltaTxn,
-        hasReadableDVs = DeletionVectorUtils.deletionVectorsReadable(deltaTxn.snapshot),
-        targetScan.copy(dataFrame = joinedDf),
-        filesToRewrite,
-        DFUDFShims.exprToColumn(generateFilterForModifiedRows(sourceRowPresentCol, None)),
-        nameToAddFileMap)
+      val touchedFiles = discovered match {
+        case Some(dvs) =>
+          try {
+            GpuDeletionVectorBitmapGenerator.writeMergeDeletionVectors(
+              spark, deltaTxn, dvs.matches, dvs.files, dvs.nameToAddFileMap)
+          } finally {
+            releaseDiscoveryDeletionVectors()
+          }
+        case None =>
+          findTouchedFilesByJoiningAgain(spark, deltaTxn, filesToRewrite)
+      }
 
       if (touchedFiles.isEmpty) {
         metrics("numTargetFilesRemoved").set(0L)
@@ -785,6 +916,41 @@ case class GpuMergeIntoCommand(
         dvActions
       }
     }
+  }
+
+  /**
+   * Joins the source with the touched files again to find the rows that a WHEN MATCHED or
+   * WHEN NOT MATCHED BY SOURCE clause modifies, when discovery did not build them.
+   */
+  private def findTouchedFilesByJoiningAgain(
+      spark: SparkSession,
+      deltaTxn: OptimisticTransaction,
+      filesToRewrite: Seq[AddFile]): Seq[TouchedFileWithDV] = {
+    val fileIndex = new TahoeBatchFileIndex(
+      spark, "merge", filesToRewrite, deltaTxn.deltaLog,
+      deltaTxn.deltaLog.dataPath, deltaTxn.snapshot)
+    val sourceDf = getMergeSource.df
+    val targetNames = target.output.map(_.name)
+    val sourceRowPresentCol = uniqueColumnName(
+      SOURCE_ROW_PRESENT_COL, sourceDf.queryExecution.analyzed.output.map(_.name) ++ targetNames)
+    val sourceWithMarker = sourceDf.withColumn(sourceRowPresentCol, lit(true))
+    val targetScan = DMLWithDeletionVectorsHelperShims.createTargetDfForGpuScanningForMatches(
+      spark,
+      target,
+      fileIndex,
+      sourceWithMarker.queryExecution.analyzed.output.map(_.name))
+    val joinType = if (notMatchedBySourceClauses.isEmpty) "inner" else "rightOuter"
+    val joinedDf = sourceWithMarker.join(
+      targetScan.dataFrame, DFUDFShims.exprToColumn(condition), joinType)
+    val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, filesToRewrite)
+    GpuDeletionVectorBitmapGenerator.findTouchedFiles(
+      spark,
+      deltaTxn,
+      hasReadableDVs = DeletionVectorUtils.deletionVectorsReadable(deltaTxn.snapshot),
+      targetScan.copy(dataFrame = joinedDf),
+      filesToRewrite,
+      DFUDFShims.exprToColumn(generateFilterForModifiedRows(sourceRowPresentCol, None)),
+      nameToAddFileMap)
   }
 
   private def clauseDisjunction(clauses: Seq[DeltaMergeIntoClause]): Expression =
@@ -1581,6 +1747,7 @@ object GpuMergeIntoCommand {
   val TARGET_ROW_ID_COL = "_target_row_id_"
   val SOURCE_ROW_ID_COL = "_source_row_id_"
   val FILE_NAME_COL = "_file_name_"
+  val FILE_ID_COL = "_file_id_"
   val SOURCE_ROW_PRESENT_COL = "_source_row_present_"
   val TARGET_ROW_PRESENT_COL = "_target_row_present_"
   val DUPLICATE_MATCH_RANK_COL = "_duplicate_match_rank_"
@@ -1592,6 +1759,15 @@ object GpuMergeIntoCommand {
   // of the Literal(null, StringType) which is needed, so using a fixed version here
   // rather than the version from Delta Lake.
   val CDC_TYPE_NOT_CDC_LITERAL = Literal(null, StringType)
+
+  /**
+   * The deletion vectors that MERGE discovery built: per touched file, the bitmap of the rows a
+   * WHEN MATCHED clause modifies, persisted on the executors until `writeDVs` writes them.
+   */
+  case class DiscoveryDeletionVectors(
+      matches: RDD[GpuDeletionVectorBitmapGenerator.MergeFileMatches],
+      files: GpuDeletionVectorBitmapGenerator.CandidateFiles,
+      nameToAddFileMap: Map[String, AddFile])
 
   /**
    * @param targetRowHasNoMatch   whether a joined row is a target row with no match in the source
