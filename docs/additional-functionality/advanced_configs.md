@@ -473,6 +473,7 @@ Name | SQL Function(s) | Description | Default Value | Notes | Since Version
 <a name="sql.expression.Sum"></a>spark.cudf.sql.expression.Sum|`sum`|Sum aggregate operator|true|None|0.1.0
 <a name="sql.expression.VariancePop"></a>spark.cudf.sql.expression.VariancePop|`var_pop`|Aggregation computing population variance|true|None|21.10.0
 <a name="sql.expression.VarianceSamp"></a>spark.cudf.sql.expression.VarianceSamp|`var_samp`, `variance`|Aggregation computing sample variance|true|None|21.10.0
+<a name="sql.expression.AssertNotNull"></a>spark.cudf.sql.expression.AssertNotNull| |Fails if the child is null, as when a nullable value is written into a NOT NULL column|true|None|Unreleased
 <a name="sql.expression.StaticInvoke"></a>spark.cudf.sql.expression.StaticInvoke| |StaticInvoke|true|The supported types are not deterministic since it's a dynamic expression|25.10.0
 <a name="sql.expression.NormalizeNaNAndZero"></a>spark.cudf.sql.expression.NormalizeNaNAndZero| |Normalize NaN and zero|true|None|0.1.0
 <a name="sql.expression.InSubqueryExec"></a>spark.cudf.sql.expression.InSubqueryExec| |Evaluates to true if values are in a subquery's result set|true|None|26.02.0

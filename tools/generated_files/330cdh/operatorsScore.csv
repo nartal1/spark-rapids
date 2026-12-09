@@ -71,6 +71,7 @@ ArraysZip,4
 Ascii,4
 Asin,4
 Asinh,4
+AssertNotNull,4
 AtLeastNNonNulls,4
 Atan,4
 Atanh,4

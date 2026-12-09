@@ -18,7 +18,7 @@ package com.nvidia.spark.rapids
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
-import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNotNull, StaticInvoke}
 import org.apache.spark.sql.rapids._
 import org.apache.spark.sql.rapids.aggregate.GpuHyperLogLogPlusPlus
 import org.apache.spark.sql.rapids.shims.GpuAscii
@@ -159,3 +159,13 @@ case class StaticInvokeConstructorRuleMeta(
     override val parent: Option[RapidsMeta[_, _, _]],
     r: DataFromReplacementRule)
   extends StaticInvokeMeta(a, conf, parent, r)
+
+case class AssertNotNullRuleMeta(
+    a: AssertNotNull,
+    override val conf: RapidsConf,
+    p: Option[RapidsMeta[_, _, _]],
+    r: DataFromReplacementRule)
+  extends UnaryExprMeta[AssertNotNull](a, conf, p, r) {
+  override def convertToGpu(child: Expression): GpuExpression =
+    GpuAssertNotNull(child, a.walkedTypePath)
+}

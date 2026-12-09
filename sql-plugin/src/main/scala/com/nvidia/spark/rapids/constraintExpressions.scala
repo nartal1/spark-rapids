@@ -17,12 +17,14 @@
 package com.nvidia.spark.rapids
 
 import ai.rapids.cudf.ast
-import com.nvidia.spark.rapids.Arm.withResource
+import com.nvidia.spark.rapids.Arm.{closeOnExcept, withResource}
 import com.nvidia.spark.rapids.RapidsPluginImplicits._
 import com.nvidia.spark.rapids.shims.ShimUnaryExpression
 
-import org.apache.spark.sql.catalyst.expressions.{Expression, TaggingExpression}
-import org.apache.spark.sql.types.ArrayType
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Expression, Literal, TaggingExpression}
+import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.types.{ArrayType, DataType}
 import org.apache.spark.sql.vectorized.ColumnarBatch
 
 
@@ -69,6 +71,41 @@ case class GpuKnownNotNull(child: Expression) extends ShimTaggingExpression
 
   override def convertToAst(numFirstTableColumns: Int): ast.AstExpression = {
     child.asInstanceOf[GpuExpression].convertToAst(numFirstTableColumns)
+  }
+}
+
+/**
+ * GPU version of Spark's `AssertNotNull`: the child's values, typed as non-nullable, or the CPU's
+ * error if any of them is null. Delta adds it when a nullable value is written into a NOT NULL
+ * column, for example in the MERGE processor's update and insert outputs.
+ */
+case class GpuAssertNotNull(child: Expression, walkedTypePath: Seq[String] = Nil)
+    extends ShimUnaryExpression with GpuExpression {
+  override def dataType: DataType = child.dataType
+  override def nullable: Boolean = false
+  override def foldable: Boolean = false
+  // It throws, so a conditional must evaluate it only on the rows that take its branch.
+  override def hasSideEffects: Boolean = true
+
+  override def columnarEval(batch: ColumnarBatch): GpuColumnVector = {
+    closeOnExcept(child.columnarEval(batch)) { col =>
+      if (col.getBase.getNullCount > 0) {
+        GpuAssertNotNull.throwNullValueError(dataType, walkedTypePath)
+      }
+      col
+    }
+  }
+}
+
+object GpuAssertNotNull {
+  /**
+   * Throws the error Spark's `AssertNotNull` throws for a null value. Evaluating the CPU
+   * expression on a null literal keeps the error class, message and exception type identical on
+   * every Spark version.
+   */
+  def throwNullValueError(dataType: DataType, walkedTypePath: Seq[String]): Nothing = {
+    AssertNotNull(Literal.create(null, dataType), walkedTypePath).eval(InternalRow.empty)
+    throw new IllegalStateException("AssertNotNull did not fail on a null value")
   }
 }
 

@@ -21,7 +21,7 @@ import com.nvidia.spark.rapids.shims._
 
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate._
-import org.apache.spark.sql.catalyst.expressions.objects.StaticInvoke
+import org.apache.spark.sql.catalyst.expressions.objects.{AssertNotNull, StaticInvoke}
 import org.apache.spark.sql.rapids._
 
 private[rapids] object GpuMiscExpressionOverrides {
@@ -154,6 +154,12 @@ private[rapids] object GpuMiscExpressionOverrides {
       StaticInvokeCheck,
       StaticInvokeConstructorRuleMeta
     ).note("The supported types are not deterministic since it's a dynamic expression"),
+    expr[AssertNotNull](
+      "Fails if the child is null, as when a nullable value is written into a NOT NULL column",
+      ExprChecks.unaryProjectInputMatchesOutput(
+        (TypeSig.commonCudfTypes + TypeSig.DECIMAL_128 + TypeSig.BINARY + TypeSig.CALENDAR +
+          TypeSig.ARRAY + TypeSig.MAP + TypeSig.STRUCT).nested(), TypeSig.all),
+      AssertNotNullRuleMeta),
     SparkShimImpl.ansiCastRule
   )
 }

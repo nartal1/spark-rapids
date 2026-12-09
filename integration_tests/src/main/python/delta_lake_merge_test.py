@@ -1550,9 +1550,9 @@ def test_delta_merge_processor_reads_only_used_columns(
         spark_tmp_path, spark_tmp_table_factory, merge_kind, persistent, low_shuffle, use_cdf):
     """The join under the merge processor reads only the columns the processor uses: never the
     unused source column `s_extra`, and the target-only columns only when a written row needs
-    them (copied rows, change data, or an UPDATE that leaves them unassigned). With the
-    non-nullable source of `update_star_insert_star` the target columns are NOT NULL, so the typed
-    nulls that stand in for dropped rows must never be written."""
+    them (copied rows, change data, or an UPDATE that leaves them unassigned). The target columns
+    are NOT NULL, so the typed nulls that stand in for dropped rows must never be written, and
+    the nullable Parquet source of the other kinds is written through AssertNotNull."""
     conf = copy_and_update(delta_merge_enabled_conf, {
         "spark.rapids.sql.delta.lowShuffleMerge.enabled": str(low_shuffle).lower(),
         "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent).lower(),
@@ -1588,13 +1588,9 @@ def test_delta_merge_processor_reads_only_used_columns(
         assert_equal(cpu_result, gpu_result)
 
     def dest_table_func(spark):
-        values = [("id", "id"), ("CAST(id AS INT)", "a"), ("CAST(id AS INT)", "b"),
-                  ("CAST(id * 2 AS INT)", "t_extra1"), ("CAST(id * 5 AS INT)", "t_extra2")]
-        if not star:
-            # Writing the nullable Parquet source into a NOT NULL column adds AssertNotNull, which
-            # moves the whole processor to the CPU, so every column is nullable.
-            values = [(f"IF(id >= 0, {v}, NULL)", name) for v, name in values]
-        return spark.range(0, 300, 1, 4).selectExpr(*[f"{v} AS {name}" for v, name in values])
+        return spark.range(0, 300, 1, 4).selectExpr(
+            "id", "CAST(id AS INT) AS a", "CAST(id AS INT) AS b",
+            "CAST(id * 2 AS INT) AS t_extra1", "CAST(id * 5 AS INT) AS t_extra2")
 
     assert_delta_sql_merge_collect(
         spark_tmp_path, spark_tmp_table_factory,
@@ -1638,6 +1634,171 @@ def test_delta_merge_processor_reads_only_used_columns(
         assert source_scans, "the source scan was not captured: " + str(
             [(node.getClass().getSimpleName(), root_paths(node)) for node in join_scans])
         assert "s_extra" not in scanned_columns(source_scans), scanned_columns(source_scans)
+
+
+# When the MERGE target is a view over a Delta read, as in delta_sql_merge_test, analysis wraps
+# each nullable source value written into a NOT NULL target column in AssertNotNull. The GPU
+# evaluates it, so the merge processor stays on the GPU. A `delta.`path`` or catalog table target
+# gets no AssertNotNull; the write's NOT NULL check rejects a NULL instead.
+_ASSERT_NOT_NULL_MERGES = {
+    "update_star_insert_star": "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+    # The source rows with a NULL `a` take neither clause, so they must not fail the MERGE.
+    "null_rows_skip_clauses":
+        "WHEN MATCHED AND s.a IS NOT NULL THEN UPDATE SET * "
+        "WHEN NOT MATCHED AND s.a IS NOT NULL THEN INSERT *",
+}
+_ASSERT_NOT_NULL_SOURCE_DIR = "MERGE_SRC_NULLABLE"
+
+
+def _assert_not_null_merge_conf(persistent, low_shuffle):
+    return copy_and_update(delta_merge_enabled_conf, {
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": str(low_shuffle).lower(),
+        "spark.databricks.delta.merge.deletionVectors.persistent": str(persistent).lower(),
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+        "spark.databricks.delta.merge.materializeSource": "none",
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false"})
+
+
+def _write_nullable_merge_source(spark, path, id_expr="id", a_expr="CAST(id * 3 AS INT)"):
+    """Writes the MERGE source to Parquet and reads it back, so every source column is nullable."""
+    spark.range(0, 400, 7).selectExpr(
+        f"{id_expr} AS id", f"{a_expr} AS a", "CAST(id + 1 AS INT) AS b") \
+        .write.mode("overwrite").parquet(path)
+    return spark.read.parquet(path)
+
+
+def _not_null_merge_target(spark):
+    # spark.range's id and the casts of it are non-nullable, so every target column is NOT NULL.
+    return spark.range(0, 300, 1, 4).selectExpr(
+        "id", "CAST(id AS INT) AS a", "CAST(id AS INT) AS b")
+
+
+def _assert_gpu_processor_asserts_not_null(captured_plans, expect_assert=True):
+    """The merge processor ran on the GPU, and evaluated GpuAssertNotNull if expect_assert."""
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    processor = "GpuRapidsProcessDeltaMergeJoinExec"
+    processor_plans = [plan for plan in captured_plans if callback.contains(plan, processor)]
+    assert processor_plans, f"{processor} was not found in the captured MERGE plans"
+    if expect_assert:
+        assert any(callback.contains(plan, "GpuAssertNotNull") for plan in processor_plans), \
+            "the GPU merge processor does not evaluate GpuAssertNotNull"
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors(),
+                    reason="Delta Lake deletion vector support is required")
+@pytest.mark.parametrize("merge_kind", list(_ASSERT_NOT_NULL_MERGES), ids=idfn)
+@pytest.mark.parametrize("persistent,low_shuffle,use_cdf", [
+    (True, False, False), (True, False, True), (False, False, False), (False, False, True),
+    # The low shuffle merge runs the processor only for change data. Its existing-DV metadata
+    # probe limits and counts Delta's object-backed file list on CPU.
+    pytest.param(False, True, True, marks=allow_non_gpu_conditional(
+        True, "LocalLimitExec", "GlobalLimitExec", "HashAggregateExec"))], ids=idfn)
+def test_delta_merge_assert_not_null_on_gpu(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, persistent, low_shuffle, use_cdf):
+    """A MERGE from a Parquet source, whose columns are nullable, into a table whose columns are
+    all NOT NULL, the join key included. The merge processor must stay on the GPU and evaluate
+    AssertNotNull there, and the table must match the CPU's."""
+    conf = _assert_not_null_merge_conf(persistent, low_shuffle)
+    expected_command = "GpuLowShuffleMergeCommand" if low_shuffle and not persistent \
+        else "GpuMergeIntoCommand"
+    source_path = spark_tmp_path + "/" + _ASSERT_NOT_NULL_SOURCE_DIR
+    a_expr = "CAST(id * 3 AS INT)" if merge_kind == "update_star_insert_star" \
+        else "IF(id % 3 = 0, NULL, CAST(id * 3 AS INT))"
+    captured_plans = []
+
+    def assert_with_capture(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command=expected_command, captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=True,
+        src_table_func=lambda spark: _write_nullable_merge_source(
+            spark, source_path, a_expr=a_expr),
+        dest_table_func=_not_null_merge_target,
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
+                  _ASSERT_NOT_NULL_MERGES[merge_kind],
+        compare_logs=False, conf=conf, assert_func=assert_with_capture)
+    _assert_gpu_processor_asserts_not_null(captured_plans)
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors(),
+                    reason="Delta Lake deletion vector support is required")
+@pytest.mark.parametrize("target", ["view", "path"], ids=idfn)
+@pytest.mark.parametrize("null_column", ["a", "id"], ids=idfn)
+@pytest.mark.parametrize("persistent", [True, False], ids=idfn)
+def test_delta_merge_assert_not_null_error(
+        spark_tmp_path, spark_tmp_table_factory, target, null_column, persistent):
+    """A NULL written into a NOT NULL column fails the MERGE the same way on CPU and GPU. A NULL
+    `a` belongs to a source row that matches a target row, so the UPDATE writes it; a NULL `id`
+    never matches, so the INSERT writes it into the key. A view target fails in AssertNotNull,
+    which DBR builds without a field path; a `delta.`path`` target fails in the write's NOT NULL
+    check."""
+    conf = _assert_not_null_merge_conf(persistent, low_shuffle=False)
+    data_path = spark_tmp_path + "/DELTA_DATA"
+    source_path = spark_tmp_path + "/" + _ASSERT_NOT_NULL_SOURCE_DIR
+    source_view = spark_tmp_table_factory.get()
+    if null_column == "a":
+        null_row = {"a_expr": "IF(id = 7, NULL, CAST(id * 3 AS INT))"}
+    else:
+        null_row = {"id_expr": "IF(id = 399, NULL, id)"}
+
+    def setup(spark):
+        setup_delta_dest_tables(spark, data_path, _not_null_merge_target,
+                                use_cdf=False, enable_deletion_vectors=True)
+        _write_nullable_merge_source(spark, source_path, **null_row)
+
+    with_cpu_session(setup, conf=conf)
+
+    def merge_into(engine):
+        def run(spark):
+            spark.read.parquet(source_path).createOrReplaceTempView(source_view)
+            if target == "view":
+                dest = spark_tmp_table_factory.get()
+                read_delta_path(spark, f"{data_path}/{engine}").createOrReplaceTempView(dest)
+            else:
+                dest = f"delta.`{data_path}/{engine}`"
+            return spark.sql(
+                f"MERGE INTO {dest} t USING {source_view} s ON t.id = s.id " +
+                _ASSERT_NOT_NULL_MERGES["update_star_insert_star"]).collect()
+        return run
+
+    if target == "view":
+        error_message = re.compile(
+            r"\[NOT_NULL_ASSERT_VIOLATION\] NULL value appeared in non-nullable field:")
+    else:
+        error_message = re.compile(
+            r"\[DELTA_NOT_NULL_CONSTRAINT_VIOLATED\] NOT NULL constraint violated for column: " +
+            null_column + r"\.")
+    assert_spark_exception(lambda: with_cpu_session(merge_into("CPU"), conf=conf), error_message)
+    callback = spark_jvm().org.apache.spark.sql.rapids.ExecutionPlanCaptureCallback
+    callback.startCapture()
+    try:
+        assert_spark_exception(
+            lambda: with_gpu_session(merge_into("GPU"), conf=conf), error_message)
+        captured_plans = callback.getResultsWithTimeout(10000)
+    finally:
+        callback.endCapture()
+    _assert_gpu_processor_asserts_not_null(captured_plans, expect_assert=target == "view")
+    # Neither MERGE committed anything.
+    tables = {engine: with_cpu_session(
+        lambda spark: read_delta_path(spark, f"{data_path}/{engine}").orderBy("id").collect(),
+        conf=conf) for engine in ("CPU", "GPU")}
+    assert_equal(tables["CPU"], tables["GPU"])
 
 
 # DBR can scan Delta table-state AddFiles through this CPU metadata operator.
