@@ -1094,7 +1094,7 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
   }
 
   private def addMergeJoinProcessor(
-      joinedPlan: LogicalPlan,
+      inputPlan: LogicalPlan,
       outputRowSchema: StructType,
       targetRowHasNoMatch: Expression,
       sourceRowHasNoMatch: Expression,
@@ -1110,6 +1110,14 @@ class LowShuffleMergeExecutor(override val context: MergeExecutorContext) extend
     def wrap(e: Expression): BaseExprMeta[Expression] = {
       GpuOverrides.wrapExpr(e, context.rapidsConf, None)
     }
+    // Both the GPU node and the CPU fallback below read this plan. The copied rows and the change
+    // data need every target column here, so only unused source columns are dropped.
+    val joinedPlan = GpuMergeIntoCommand.pruneMergeProcessorInput(inputPlan,
+      Seq(targetRowHasNoMatch, sourceRowHasNoMatch) ++
+        matchedConditions ++ matchedOutputs.flatten.flatten ++
+        notMatchedConditions ++ notMatchedOutputs.flatten.flatten ++
+        notMatchedBySourceConditions ++ notMatchedBySourceOutputs.flatten.flatten ++
+        noopCopyOutput ++ deleteRowOutput)
 
     val targetRowHasNoMatchMeta = wrap(targetRowHasNoMatch)
     val sourceRowHasNoMatchMeta = wrap(sourceRowHasNoMatch)
