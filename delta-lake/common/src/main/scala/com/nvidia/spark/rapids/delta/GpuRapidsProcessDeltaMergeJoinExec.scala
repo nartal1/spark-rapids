@@ -299,7 +299,43 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     None
   }
 
+  // Whether a piece of the current batch may hold rows that ROW_DROPPED_COL drops. Without the
+  // column's position every piece is assumed to.
+  private[this] var dropFilterNeeded = true
+
+  // The value of an output's ROW_DROPPED_COL when it is a literal and the command gave its
+  // position.
+  private def rowDroppedLiteral(exprs: Seq[Expression]): Option[Boolean] =
+    rowDroppedColumnIndex.flatMap { i =>
+      exprs.lift(i).collect {
+        case GpuLiteral(dropped: java.lang.Boolean, _) => dropped.booleanValue
+      }
+    }
+
+  /**
+   * Projects one clause output onto the rows that take it. When the output drops every row, only
+   * the control columns after ROW_DROPPED_COL are evaluated, for their row-count metric, and the
+   * rows are neither built nor kept, so they need no filtering later.
+   */
+  private def projectOutput(
+      batch: ColumnarBatch,
+      exprs: Seq[Expression],
+      results: ArrayBuffer[ColumnarBatch]): Unit = {
+    rowDroppedLiteral(exprs) match {
+      case Some(true) =>
+        withResource(GpuProjectExec.project(batch, exprs.drop(rowDroppedColumnIndex.get + 1))) {
+          _ => ()
+        }
+      case dropped =>
+        results.append(GpuProjectExec.project(batch, exprs))
+        if (!dropped.contains(false)) {
+          dropFilterNeeded = true
+        }
+    }
+  }
+
   private def processSingleBatch(input: ColumnarBatch): ColumnarBatch = {
+    dropFilterNeeded = rowDroppedColumnIndex.isEmpty
     val (targetNoMatchBatch, targetMatchBatch) =
       splitBatchAndClose(input, inputTypes, targetRowHasNoMatch)
     // Target rows without a source match are handled by the NOT MATCHED BY SOURCE clauses.
@@ -338,21 +374,30 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
       }
     }
     val shouldNotDeleteBatch = withResource(bigTable) { _ =>
-      // The command that built the plan knows where the control column sits. Without that, if
-      // ROW_DROPPED_COL is not in the output schema then CDC must be disabled and it's the column
-      // after our output cols.
-      val shouldDeleteColumnIndex = rowDroppedColumnIndex.getOrElse {
-        output.zipWithIndex.find(_._1.name == GpuDeltaMergeConstants.ROW_DROPPED_COL).map(_._2)
-            .getOrElse(output.size)
-      }
-      val shouldDeleteColumn = bigTable.getColumn(shouldDeleteColumnIndex)
-      withResource(shouldDeleteColumn.not()) { notDeleteColumn =>
-        withResource(bigTable.filter(notDeleteColumn)) { notDeleteTable =>
-          GpuColumnVector.from(notDeleteTable, intermediateTypes)
-        }
+      if (!dropFilterNeeded) {
+        // Every kept piece writes all of its rows.
+        GpuColumnVector.from(bigTable, intermediateTypes)
+      } else {
+        filterDroppedRows(bigTable)
       }
     }
     GpuProjectExec.projectAndClose(shouldNotDeleteBatch, outputExprs, NoopMetric)
+  }
+
+  private def filterDroppedRows(bigTable: Table): ColumnarBatch = {
+    // The command that built the plan knows where the control column sits. Without that, if
+    // ROW_DROPPED_COL is not in the output schema then CDC must be disabled and it's the column
+    // after our output cols.
+    val shouldDeleteColumnIndex = rowDroppedColumnIndex.getOrElse {
+      output.zipWithIndex.find(_._1.name == GpuDeltaMergeConstants.ROW_DROPPED_COL).map(_._2)
+          .getOrElse(output.size)
+    }
+    val shouldDeleteColumn = bigTable.getColumn(shouldDeleteColumnIndex)
+    withResource(shouldDeleteColumn.not()) { notDeleteColumn =>
+      withResource(bigTable.filter(notDeleteColumn)) { notDeleteTable =>
+        GpuColumnVector.from(notDeleteTable, intermediateTypes)
+      }
+    }
   }
 
   private def processProjectionSeries(
@@ -371,16 +416,14 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
           leftOverBatch = notMatchBatch
           closeOnExcept(notMatchBatch) { _ =>
             withResource(matchBatch) { _ =>
-              output.foreach { exprs =>
-                results.append(GpuProjectExec.project(matchBatch, exprs))
-              }
+              output.foreach(exprs => projectOutput(matchBatch, exprs, results))
             }
           }
         }
       }
       withResource(leftOverBatch) { _ =>
         if (leftOverBatch.numRows() > 0) {
-          results.append(GpuProjectExec.project(leftOverBatch, default))
+          projectOutput(leftOverBatch, default, results)
         }
       }
       results.toSeq
@@ -392,30 +435,75 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
       inputTypes: Array[DataType],
       predicate: Expression): (ColumnarBatch, ColumnarBatch) = {
     withResource(input) { _ =>
-      withResource(GpuColumnVector.from(input)) { inTable =>
-        // A clause condition that evaluates to NULL is false in SQL: the row moves on to the
-        // next clause or to the default output. cuDF's filter drops rows whose mask is NULL, and
-        // NOT NULL is NULL, so without this both halves would lose the row.
-        val predCol = withResource(predicate.columnarEval(input)) { evaluated =>
-          nullsAsFalse(evaluated.getBase)
-        }
-        val matchedBatch = closeOnExcept(predCol) { _ =>
-          withResource(inTable.filter(predCol)) { matchedTable =>
-            GpuColumnVector.from(matchedTable, inputTypes)
-          }
-        }
-        closeOnExcept(matchedBatch) { _ =>
-          val notPredCol = withResource(predCol) { _ =>
-            predCol.not()
-          }
-          val notMatchedBatch = withResource(notPredCol) { _ =>
-            withResource(inTable.filter(notPredCol)) { notMatchedTable =>
-              GpuColumnVector.from(notMatchedTable, inputTypes)
+      predicate match {
+        // An unconditional clause takes every row: nothing to evaluate or copy.
+        case GpuLiteral(matches: java.lang.Boolean, _) if matches != null =>
+          wholeBatchTo(matched = matches.booleanValue, input, inputTypes)
+        case _ if input.numRows() == 0 =>
+          wholeBatchTo(matched = true, input, inputTypes)
+        case _ =>
+          splitByPredicate(input, inputTypes, predicate)
+      }
+    }
+  }
+
+  /** The batch on one side of a split and an empty batch on the other. */
+  private def wholeBatchTo(
+      matched: Boolean,
+      input: ColumnarBatch,
+      inputTypes: Array[DataType]): (ColumnarBatch, ColumnarBatch) = {
+    val whole = GpuColumnVector.incRefCounts(input)
+    closeOnExcept(whole) { _ =>
+      val empty = GpuColumnVector.emptyBatchFromTypes(inputTypes)
+      if (matched) (whole, empty) else (empty, whole)
+    }
+  }
+
+  private def splitByPredicate(
+      input: ColumnarBatch,
+      inputTypes: Array[DataType],
+      predicate: Expression): (ColumnarBatch, ColumnarBatch) = {
+    // A clause condition that evaluates to NULL is false in SQL: the row moves on to the
+    // next clause or to the default output. cuDF's filter drops rows whose mask is NULL, and
+    // NOT NULL is NULL, so without this both halves would lose the row.
+    val predCol = withResource(predicate.columnarEval(input)) { evaluated =>
+      nullsAsFalse(evaluated.getBase)
+    }
+    // Often every row takes the same side, for example when no row of the batch lacks a match or
+    // a clause condition holds for every row that reaches it. Then neither half is copied.
+    val side = closeOnExcept(predCol) { _ =>
+      if (withResource(predCol.all())(s => s.isValid && s.getBoolean)) {
+        Some(true)
+      } else if (withResource(predCol.any())(s => !(s.isValid && s.getBoolean))) {
+        Some(false)
+      } else {
+        None
+      }
+    }
+    side match {
+      case Some(matched) =>
+        predCol.close()
+        wholeBatchTo(matched, input, inputTypes)
+      case None =>
+        val table = closeOnExcept(predCol)(_ => GpuColumnVector.from(input))
+        withResource(table) { inTable =>
+          val matchedBatch = closeOnExcept(predCol) { _ =>
+            withResource(inTable.filter(predCol)) { matchedTable =>
+              GpuColumnVector.from(matchedTable, inputTypes)
             }
           }
-          (matchedBatch, notMatchedBatch)
+          closeOnExcept(matchedBatch) { _ =>
+            val notPredCol = withResource(predCol) { _ =>
+              predCol.not()
+            }
+            val notMatchedBatch = withResource(notPredCol) { _ =>
+              withResource(inTable.filter(notPredCol)) { notMatchedTable =>
+                GpuColumnVector.from(notMatchedTable, inputTypes)
+              }
+            }
+            (matchedBatch, notMatchedBatch)
+          }
         }
-      }
     }
   }
 
