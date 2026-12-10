@@ -1640,6 +1640,112 @@ def test_delta_merge_processor_reads_only_used_columns(
         assert "s_extra" not in scanned_columns(source_scans), scanned_columns(source_scans)
 
 
+# The other MERGE forms NVIDIA/cudf-spark#17380 asks to cover, each with an in-memory source that
+# has every target column, as in the issue.
+_PROCESSOR_PRUNING_VARIANTS = {
+    # Unmatched target rows are deleted on a target-column condition, so the target provides `a`.
+    "not_matched_by_source":
+        "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT * "
+        "WHEN NOT MATCHED BY SOURCE AND t.a % 4 = 0 THEN DELETE",
+    # Every 14th source key appears twice; the copy with a = -1 matches no clause, and Databricks
+    # applies the WHEN MATCHED conditions when detecting multiple matches, so the merge is not
+    # ambiguous and goes through the de-duplication window.
+    "duplicate_matches":
+        "WHEN MATCHED AND s.a >= 0 THEN UPDATE SET * WHEN NOT MATCHED AND s.a >= 0 THEN INSERT *",
+    # The source adds `new_col`, which schema evolution adds to the target.
+    "schema_evolution": "WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+    # A non-deterministic value (always 0) is evaluated once, below the pruning projection.
+    "nondeterministic_value":
+        "WHEN MATCHED THEN UPDATE SET t.a = s.a + CAST(floor(rand()) AS INT), t.b = s.b, "
+        "t.t_extra1 = s.t_extra1, t.t_extra2 = s.t_extra2 WHEN NOT MATCHED THEN INSERT *",
+}
+
+
+@allow_non_gpu(*delta_meta_allow)
+@delta_lake
+@ignore_order
+@pytest.mark.skipif(not is_databricks173_or_later(),
+                    reason="Persistent-DV MERGE acceleration requires Databricks 17.3+")
+@pytest.mark.skipif(not supports_delta_lake_deletion_vectors(),
+                    reason="Delta Lake deletion vector support is required")
+@pytest.mark.parametrize("merge_kind", list(_PROCESSOR_PRUNING_VARIANTS), ids=idfn)
+@pytest.mark.parametrize("use_cdf", [False, True], ids=idfn)
+def test_delta_merge_processor_pruning_variants(
+        spark_tmp_path, spark_tmp_table_factory, merge_kind, use_cdf):
+    """A persistent-DV MERGE with low shuffle merge off reads from the target only the columns
+    its written rows need. Without change data that is `id`, plus `a` for the NOT MATCHED BY
+    SOURCE condition; change data needs every target column for its pre-images."""
+    conf = copy_and_update(delta_merge_enabled_conf, {
+        "spark.rapids.sql.delta.lowShuffleMerge.enabled": "false",
+        "spark.databricks.delta.merge.deletionVectors.persistent": "true",
+        "spark.databricks.delta.deletionVectors.useMetadataRowIndex": "true",
+        "spark.rapids.sql.delta.deletionVectors.predicatePushdown.enabled": "true",
+        "spark.databricks.delta.schema.autoMerge.enabled":
+            str(merge_kind == "schema_evolution").lower(),
+        "spark.databricks.delta.autoCompact.enabled": "false",
+        "spark.databricks.delta.optimizeWrite.enabled": "false"})
+
+    def src_table_func(spark):
+        columns = ["id", "CAST(id * 3 AS INT) AS a", "CAST(id + 1 AS INT) AS b",
+                   "CAST(-id AS INT) AS t_extra1", "CAST(id * 11 AS INT) AS t_extra2"]
+        if merge_kind == "schema_evolution":
+            columns.append("CAST(id * 13 AS INT) AS new_col")
+        source = spark.range(0, 400, 7).selectExpr(*columns)
+        if merge_kind == "duplicate_matches":
+            source = source.union(spark.range(0, 400, 14).selectExpr(
+                "id", "CAST(-1 AS INT) AS a", "CAST(-2 AS INT) AS b",
+                "CAST(-3 AS INT) AS t_extra1", "CAST(-4 AS INT) AS t_extra2"))
+        return source
+
+    def dest_table_func(spark):
+        return spark.range(0, 300, 1, 4).selectExpr(
+            "id", "CAST(id AS INT) AS a", "CAST(id AS INT) AS b",
+            "CAST(id * 2 AS INT) AS t_extra1", "CAST(id * 5 AS INT) AS t_extra2")
+
+    captured_plans = []
+
+    def assert_with_capture(do_merge, data_path, conf, expect_write=True):
+        cpu_result = with_cpu_session(lambda spark: do_merge(spark, data_path + "/CPU"), conf=conf)
+        gpu_result = assert_rapids_delta_write(
+            lambda spark: do_merge(spark, data_path + "/GPU"), conf=conf,
+            expected_command="GpuMergeIntoCommand", captured_plans_out=captured_plans)
+        assert_equal(cpu_result, gpu_result)
+
+    assert_delta_sql_merge_collect(
+        spark_tmp_path, spark_tmp_table_factory,
+        use_cdf=use_cdf, enable_deletion_vectors=True,
+        src_table_func=src_table_func,
+        dest_table_func=dest_table_func,
+        merge_sql="MERGE INTO {dest_table} t USING {src_table} s ON t.id = s.id " +
+                  _PROCESSOR_PRUNING_VARIANTS[merge_kind],
+        compare_logs=False, conf=conf, assert_func=assert_with_capture)
+
+    # The source is in memory, so the file scans under the join read the target. Delta may
+    # materialize the source, which is then scanned with the same column names but not as a file.
+    target_scans = []
+    for plan in captured_plans:
+        nodes = collect_plan_nodes(plan, include_wrapped=True)
+        if any(node.getClass().getSimpleName() == "GpuRapidsProcessDeltaMergeJoinExec"
+               for node in nodes):
+            target_scans += [node for node in nodes
+                             if "FileSourceScanExec" in node.getClass().getSimpleName()]
+    assert target_scans, "the target scan under the GPU MERGE join was not captured"
+    scans = []
+    for node in target_scans:
+        names = []
+        output = node.output().iterator()
+        while output.hasNext():
+            names.append(output.next().name())
+        scans.append((node.getClass().getSimpleName(), names))
+    scanned = {name for _, names in scans for name in names}
+    scanned &= {"id", "a", "b", "t_extra1", "t_extra2", "new_col"}
+    if use_cdf:
+        assert {"t_extra1", "t_extra2"} <= scanned, scans
+    else:
+        expected = {"id", "a"} if merge_kind == "not_matched_by_source" else {"id"}
+        assert scanned == expected, scans
+
+
 # DBR can scan Delta table-state AddFiles through this CPU metadata operator.
 @allow_non_gpu("ColumnarToRowExec", "ExternalRDDScanExec", *delta_meta_allow)
 @delta_lake
