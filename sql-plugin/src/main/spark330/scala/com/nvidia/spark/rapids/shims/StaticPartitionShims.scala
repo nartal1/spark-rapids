@@ -23,6 +23,7 @@ package com.nvidia.spark.rapids.shims
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
+import org.apache.spark.sql.execution.datasources.PartitionDirectory
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
 
 object StaticPartitionShims {
@@ -34,4 +35,8 @@ object StaticPartitionShims {
 
   /** Get the static partitions associated with a relation, if any. */
   def getStaticPartitions(relation: HadoopFsRelation): Option[Seq[FilePartition]] = None
+
+  /** The split size for a non-bucketed scan of `selected`: Spark's. */
+  def maxSplitBytes(scan: GpuFileSourceScanExec, selected: Array[PartitionDirectory]): Long =
+    FilePartition.maxSplitBytes(scan.relation.sparkSession, selected)
 }

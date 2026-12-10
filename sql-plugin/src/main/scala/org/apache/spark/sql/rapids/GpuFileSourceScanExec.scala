@@ -594,7 +594,7 @@ case class GpuFileSourceScanExec(
       val openCostInBytes = fsRelation.sparkSession.sessionState.conf.filesOpenCostInBytes
       val maxSplitBytes = ScanSplitHeuristic.learnedFileSplit(historyKey, fsRelation.sparkSession,
         dynamicallySelectedPartitions.map(_.files.map(_.getLen).sum).sum,
-        FilePartition.maxSplitBytes(fsRelation.sparkSession, dynamicallySelectedPartitions))
+        StaticPartitionShims.maxSplitBytes(this, dynamicallySelectedPartitions))
       logInfo(s"Planning scan with bin packing, max size: $maxSplitBytes bytes, " +
         s"open cost is considered as scanning $openCostInBytes bytes.")
 
