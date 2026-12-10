@@ -620,7 +620,8 @@ case class GpuMergeIntoCommand(
     //     target row is modified by multiple user or not
     // - the target file name the row is from to later identify the files touched by matched rows
     val joinType = if (notMatchedBySourceClauses.isEmpty) "inner" else "right_outer"
-    val targetPlanDF = Dataset.ofRows(spark, buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles))
+    val targetPlanDF = Dataset.ofRows(spark,
+      buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles, disableScanTaskProration = true))
     // The helper names are chosen to be absent from both sides (see uniqueColumnName), so
     // attaching them cannot replace a user column and they resolve unambiguously after the join.
     val userColumns = sourceDF.columns.toSeq ++ targetPlanDF.columns.toSeq
@@ -736,9 +737,10 @@ case class GpuMergeIntoCommand(
     val nameToAddFileMap = generateCandidateFileMap(targetDeltaLog.dataPath, dataSkippedFiles)
     val files = GpuDeletionVectorBitmapGenerator.candidateFiles(
       nameToAddFileMap, DeletionVectorUtils.deletionVectorsReadable(deltaTxn.snapshot))
+    // A discovery scan, so its split size is not prorated (see buildTargetPlanWithFiles).
     val fileIndex = new TahoeBatchFileIndex(
       spark, "merge", dataSkippedFiles, deltaTxn.deltaLog, deltaTxn.deltaLog.dataPath,
-      deltaTxn.snapshot)
+      deltaTxn.snapshot, disableScanTaskProration = true)
     val sourceNames = sourceDF.queryExecution.analyzed.output.map(_.name)
     val targetScan = DMLWithDeletionVectorsHelperShims.createTargetDfForGpuScanningForMatches(
       spark, target, fileIndex, sourceNames)
@@ -791,7 +793,8 @@ case class GpuMergeIntoCommand(
     logTrace(s"findTouchedFiles: matched files:\n\t${touchedAddFiles.map(_.path)
         .mkString("\n\t")}")
     // The empty-target check needs only the target rows, not the GPU row index.
-    (touchedAddFiles, Dataset.ofRows(spark, buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles)))
+    (touchedAddFiles, Dataset.ofRows(spark,
+      buildTargetPlanWithFiles(deltaTxn, dataSkippedFiles, disableScanTaskProration = true)))
   }
 
   /** Unpersists the deletion vectors that discovery built, if any. */
@@ -1590,10 +1593,17 @@ case class GpuMergeIntoCommand(
    * Build a new logical plan using the given `files` that has the same output columns (exprIds)
    * as the `target` logical plan, so that existing update/insert expressions can be applied
    * on this new plan.
+   *
+   * `disableScanTaskProration` keeps the scan's split size from being raised by the share of
+   * the columns it reads (see spark.databricks.sql.files.prorateMaxPartitionBytes.enabled). The
+   * Databricks MERGE does not prorate its scan that finds the touched files: it drops the
+   * columns that the scan does not need from the relation, so the scan reads all the columns
+   * that remain. The other target scans are prorated.
    */
   private def buildTargetPlanWithFiles(
       deltaTxn: OptimisticTransaction,
-      files: Seq[AddFile]): LogicalPlan = {
+      files: Seq[AddFile],
+      disableScanTaskProration: Boolean = false): LogicalPlan = {
     val targetOutputCols = getTargetOutputCols(deltaTxn)
     val targetOutputColsMap = {
       val colsMap: Map[String, NamedExpression] = targetOutputCols.view
@@ -1608,8 +1618,8 @@ case class GpuMergeIntoCommand(
     val plan = {
       // We have to do surgery to use the attributes from `targetOutputCols` to scan the table.
       // In cases of schema evolution, they may not be the same type as the original attributes.
-      val original =
-      deltaTxn.deltaLog.createDataFrame(deltaTxn.snapshot, files).queryExecution.analyzed
+      val original = deltaTxn.deltaLog.createDataFrame(deltaTxn.snapshot, files,
+        disableScanTaskProration = disableScanTaskProration).queryExecution.analyzed
       val transformed = original.transform {
         case r: LogicalRelation =>
           r.copy(

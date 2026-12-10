@@ -19,25 +19,22 @@
 spark-rapids-shim-json-lines ***/
 package com.nvidia.spark.rapids.shims
 
-import scala.util.Try
-
+import com.databricks.sql.DatabricksSQLConf
+import com.databricks.sql.transaction.tahoe.files.TahoeBatchFileIndex
 import com.databricks.sql.transaction.tahoe.files.TahoeFileIndexWithStaticPartitions
-import com.nvidia.spark.rapids.perf.ScanSplitHeuristic
 
-import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.sql.execution.FileSourceScanExec
 import org.apache.spark.sql.execution.datasources.FilePartition
 import org.apache.spark.sql.execution.datasources.HadoopFsRelation
 import org.apache.spark.sql.execution.datasources.PartitionDirectory
 import org.apache.spark.sql.execution.datasources.csv.CSVFileFormat
+import org.apache.spark.sql.execution.datasources.parquet.DatabricksSpecificParquetRecordReaderBase
 import org.apache.spark.sql.execution.datasources.parquet.ParquetFileFormat
 import org.apache.spark.sql.execution.rapids.shims.FilePartitionShims
 import org.apache.spark.sql.rapids.GpuFileSourceScanExec
+import org.apache.spark.sql.types.{LongType, StructField, StructType}
 
 object StaticPartitionShims {
-  private val PRORATE_ENABLED = "spark.databricks.sql.files.prorateMaxPartitionBytes.enabled"
-  private val PRORATE_UBOUND = "spark.databricks.sql.files.prorateMaxPartitionBytes.ubound"
-
   def getPartitionPlanningScan(scan: FileSourceScanExec): Option[FileSourceScanExec] = {
     if (scan.relation.fileFormat.isInstanceOf[CSVFileFormat]) Some(scan) else None
   }
@@ -57,36 +54,86 @@ object StaticPartitionShims {
   }
 
   /**
-   * The split size for a non-bucketed scan of `selected`: Spark's, raised for a Parquet scan
-   * that reads only some of the columns as the Databricks CPU scan raises it (see
-   * spark.cudf.sql.format.parquet.prorateMaxPartitionBytes.enabled), but at most to the GPU's
-   * own ubound, which is below the Databricks default. Spark's
-   * `FilePartition.maxSplitBytes` does not prorate, so without this a GPU scan of a few columns
-   * of large files reads one file per task. Like Spark's, the size is at most the listed bytes
-   * per core, so a small scan keeps its parallelism, and it is never below Spark's.
+   * The split size for a non-bucketed scan of `selected`: Spark's, or for a Parquet scan that
+   * reads only some of the columns, the split size the Databricks CPU scan prorates it to (see
+   * [[databricksProratedSplitBytes]]). Spark's `FilePartition.maxSplitBytes` does not prorate,
+   * so without this a GPU scan of a few columns of large files reads one file per task.
    */
   def maxSplitBytes(scan: GpuFileSourceScanExec, selected: Array[PartitionDirectory]): Long = {
-    val spark = scan.relation.sparkSession
-    val sparkSplit = FilePartition.maxSplitBytes(spark, selected)
-    val sqlConf = spark.sessionState.conf
-    // Each row size is the sum of the columns' DataType.defaultSize, as Spark estimates it.
-    val readRowSize = math.max(scan.requiredSchema.defaultSize, 1)
-    val fileRowSize = scan.relation.dataSchema.defaultSize
-    val prorate = scan.rapidsConf.isParquetProrateMaxPartitionBytesEnabled &&
-      scan.relation.fileFormat.isInstanceOf[ParquetFileFormat] && fileRowSize > readRowSize &&
-      Try(sqlConf.getConfString(PRORATE_ENABLED).toBoolean).getOrElse(false)
-    if (prorate) {
-      val dbrUbound = Try(JavaUtils.byteStringAsBytes(sqlConf.getConfString(PRORATE_UBOUND)))
-        .getOrElse(sqlConf.filesMaxPartitionBytes)
-      val ubound = math.min(dbrUbound, scan.rapidsConf.parquetProrateMaxPartitionBytesUbound)
-      val prorated = math.min(ubound,
-        (BigDecimal(sqlConf.filesMaxPartitionBytes) * fileRowSize / readRowSize).toLong)
-      val openCost = sqlConf.filesOpenCostInBytes
-      val totalBytes = selected.iterator.flatMap(_.files.iterator.map(_.getLen + openCost)).sum
-      val bytesPerCore = totalBytes / ScanSplitHeuristic.minPartitionNum(spark)
-      math.max(sparkSplit, math.min(prorated, math.max(openCost, bytesPerCore)))
+    val prorated = if (scan.rapidsConf.isParquetProrateMaxPartitionBytesEnabled &&
+        scan.relation.fileFormat.isInstanceOf[ParquetFileFormat]) {
+      databricksProratedSplitBytes(scan.relation, scan.requiredSchema, selected)
     } else {
-      sparkSplit
+      None
     }
+    prorated.getOrElse(FilePartition.maxSplitBytes(scan.relation.sparkSession, selected))
+  }
+
+  private val internalColumnNames = Set(
+    DatabricksSpecificParquetRecordReaderBase.ROW_INDEX_COLUMN_NAME,
+    DatabricksSpecificParquetRecordReaderBase.SKIP_COLUMN_NAME)
+
+  private def rowSize(fields: Seq[StructField]): Long =
+    fields.map(_.dataType.defaultSize.toLong).sum
+
+  /**
+   * The split size the Databricks CPU scan uses for a Parquet scan of `selected` that reads
+   * `requiredSchema` of `relation`, when it prorates the split size by the columns read, and
+   * None when it does not. This follows the Databricks scan's own rule: with
+   * spark.databricks.sql.files.prorateMaxPartitionBytes.enabled and a relation whose file index
+   * does not disable proration, spark.sql.files.maxPartitionBytes times the ratio, rounded down,
+   * of the estimated row sizes of the table's columns and of the columns read, at most the
+   * listed bytes per core divided by spark.databricks.sql.files.prorateMaxPartitionBytes.
+   * parallelismFactor and at most spark.databricks.sql.files.prorateMaxPartitionBytes.ubound,
+   * and then at most the bytes per core. It does not prorate a scan too small to have that many
+   * bytes per core, and the split size is then Spark's.
+   */
+  def databricksProratedSplitBytes(
+      relation: HadoopFsRelation,
+      requiredSchema: StructType,
+      selected: Seq[PartitionDirectory]): Option[Long] = {
+    val spark = relation.sparkSession
+    val conf = spark.sessionState.conf
+    val disabled = relation.location match {
+      case t: TahoeBatchFileIndex => t.disableScanTaskProration
+      case _ => false
+    }
+    val dataFields = relation.dataSchema.fields.toSeq.filterNot(f => internalColumnNames(f.name))
+    if (!conf.getConf(DatabricksSQLConf.FILES_PRORATE_MAX_PARTITION_BYTES_ENABLED) || disabled ||
+        dataFields.isEmpty) {
+      return None
+    }
+    val dataSize = if (conf.getConf(
+        DatabricksSQLConf.Optimizer.STRUCT_SIZE_IN_BYTES_ESTIMATE_INCLUDE_SCHEMA_PRUNING)) {
+      val (num, den) = relation.schemaPruningFactor(true)
+      (BigInt(rowSize(dataFields)) * den / num).toLong
+    } else {
+      rowSize(dataFields)
+    }
+    val readFields = requiredSchema.fields.toSeq.filterNot(f => internalColumnNames(f.name))
+    val readSize =
+      if (readFields.nonEmpty) rowSize(readFields) else math.min(LongType.defaultSize, dataSize)
+    if (dataSize == readSize) {
+      return None
+    }
+    val openCost = conf.filesOpenCostInBytes
+    val totalBytes = selected.iterator.flatMap(_.files.iterator)
+      .map(f => f.getLen * relation.compressorFactor + openCost).sum
+    val parallelism = math.min(
+      conf.getConf(DatabricksSQLConf.AdaptiveExecution
+        .ADAPTIVE_PARALLELISM_MAX_PARALLELISM_FOR_DATASOURCESCANEXEC),
+      spark.sharedState.adaptiveParallelism.defaultParallelism)
+    val bytesPerCore = totalBytes.toLong / parallelism
+    val factor =
+      conf.getConf(DatabricksSQLConf.FILES_PRORATE_MAX_PARTITION_BYTES_PARALLELISM_FACTOR)
+    val cap = math.min((bytesPerCore / factor).toInt.toLong,
+      conf.getConf(DatabricksSQLConf.FILES_PRORATE_MAX_PARTITION_BYTES_UBOUND))
+    val maxPartitionBytes = conf.filesMaxPartitionBytes
+    if (maxPartitionBytes >= cap) {
+      return None
+    }
+    val prorated =
+      if (readSize == 0) cap else math.min(maxPartitionBytes * (dataSize / readSize), cap)
+    Some(math.min(prorated, math.max(openCost, bytesPerCore)))
   }
 }

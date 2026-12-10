@@ -891,9 +891,6 @@ class RapidsConf(rawConf: Map[String, String]) extends Logging {
   lazy val isParquetProrateMaxPartitionBytesEnabled: Boolean =
     get(PARQUET_PRORATE_MAX_PARTITION_BYTES)
 
-  lazy val parquetProrateMaxPartitionBytesUbound: Long =
-    get(PARQUET_PRORATE_MAX_PARTITION_BYTES_UBOUND)
-
   lazy val isParquetAutoReaderEnabled: Boolean =
     RapidsReaderType.withName(get(PARQUET_READER_TYPE)) == RapidsReaderType.AUTO
 

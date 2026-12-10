@@ -1207,28 +1207,33 @@ def test_parquet_interleaved_file_splits_partition_value_alignment(
 @pytest.mark.skipif(not is_databricks_runtime(),
                     reason="Only Databricks prorates the split size by the columns read")
 def test_parquet_split_size_prorated_by_columns_read(spark_tmp_path):
-    # Eight files of twenty long columns, each file larger than the 1 MiB split size. A scan of
-    # one column raises the split size twentyfold, so a task reads several files instead of
-    # part of one.
+    # Eight files of twenty long columns, each file larger than the 1 MiB split size. With one
+    # core for the scan, a scan of one column raises the split size twentyfold, so a task reads
+    # several files instead of part of one, and the GPU scan has as many tasks as the CPU scan.
     data_path = spark_tmp_path + '/PARQUET_DATA'
     gen_list = [('c{}'.format(i), LongGen()) for i in range(20)]
     with_cpu_session(lambda spark: gen_df(spark, gen_list, length=80000)
                      .repartition(8).write.parquet(data_path))
+    max_scan_parallelism = 'spark.databricks.adaptiveParallelism.maxParallelismForDataSourceScanExec'
     conf = {'spark.sql.files.maxPartitionBytes': str(1 << 20),
             'spark.sql.files.minPartitionNum': '1',
-            'spark.databricks.sql.files.prorateMaxPartitionBytes.enabled': 'true'}
+            'spark.databricks.sql.files.prorateMaxPartitionBytes.enabled': 'true',
+            max_scan_parallelism: '1'}
     unprorated_conf = copy_and_update(conf, {
         'spark.cudf.sql.format.parquet.prorateMaxPartitionBytes.enabled': 'false'})
-    # The GPU's own ubound, here the 1 MiB split size, caps the proration.
-    capped_conf = copy_and_update(conf, {
-        'spark.cudf.sql.format.parquet.prorateMaxPartitionBytes.ubound': str(1 << 20)})
+    # Databricks prorates only a scan with more than parallelismFactor splits' worth of bytes
+    # per core, which these files are not with a factor of 1000.
+    small_scan_conf = copy_and_update(conf, {
+        'spark.databricks.sql.files.prorateMaxPartitionBytes.parallelismFactor': '1000'})
 
     def num_splits(spark):
         return spark.read.parquet(data_path).select('c0').rdd.getNumPartitions()
     prorated = with_gpu_session(num_splits, conf=conf)
+    cpu_prorated = with_cpu_session(num_splits, conf=conf)
     unprorated = with_gpu_session(num_splits, conf=unprorated_conf)
-    capped = with_gpu_session(num_splits, conf=capped_conf)
-    assert prorated < 8 < unprorated == capped, (prorated, unprorated, capped)
+    small_scan = with_gpu_session(num_splits, conf=small_scan_conf)
+    assert prorated == cpu_prorated < 8 < unprorated == small_scan, \
+        (prorated, cpu_prorated, unprorated, small_scan)
     assert_gpu_and_cpu_are_equal_collect(
         lambda spark: spark.read.parquet(data_path).select('c0'), conf=conf)
 

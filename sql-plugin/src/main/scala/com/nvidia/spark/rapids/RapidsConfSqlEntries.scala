@@ -542,27 +542,16 @@ private[rapids] trait RapidsConfSqlEntries extends RapidsConfResourceEntries {
 
   val PARQUET_PRORATE_MAX_PARTITION_BYTES =
     conf("spark.cudf.sql.format.parquet.prorateMaxPartitionBytes.enabled")
-      .doc("On Databricks, when true and spark.databricks.sql.files.prorateMaxPartitionBytes." +
-          "enabled is true, a GPU Parquet scan that reads only some of the columns raises its " +
-          "split size as the Databricks CPU scan does: spark.sql.files.maxPartitionBytes times " +
-          "the ratio of the estimated row sizes of all the columns and of the columns read, up " +
-          "to the smaller of spark.databricks.sql.files.prorateMaxPartitionBytes.ubound and " +
-          "spark.cudf.sql.format.parquet.prorateMaxPartitionBytes.ubound. A task then reads " +
-          "several large files, in parallel with the multithreaded reader, instead of one. The " +
-          "split size is never below Spark's. No effect elsewhere.")
+      .doc("On Databricks, when true, a GPU Parquet scan that reads only some of the columns " +
+          "uses the split size that the Databricks CPU scan prorates it to when " +
+          "spark.databricks.sql.files.prorateMaxPartitionBytes.enabled is true: " +
+          "spark.sql.files.maxPartitionBytes times the ratio of the estimated row sizes of all " +
+          "the columns and of the columns read, within the bounds the Databricks confs set. A " +
+          "task then reads several large files instead of one. When false, or elsewhere, the " +
+          "split size is Spark's.")
       .internal()
       .booleanConf
       .createWithDefault(true)
-
-  val PARQUET_PRORATE_MAX_PARTITION_BYTES_UBOUND =
-    conf("spark.cudf.sql.format.parquet.prorateMaxPartitionBytes.ubound")
-      .doc("The largest split size that spark.cudf.sql.format.parquet." +
-          "prorateMaxPartitionBytes.enabled raises a GPU Parquet scan to, if the Databricks " +
-          "ubound is larger. Fewer, larger tasks cost the GPU less per file, but too few " +
-          "leave GPU slots idle while the largest tasks finish.")
-      .internal()
-      .bytesConf(ByteUnit.BYTE)
-      .createWithDefault(512L * 1024 * 1024)
 
   val PARQUET_HYBRID_SCAN_ENABLED =
     conf("spark.cudf.sql.format.parquet.hybridScan.enabled")
