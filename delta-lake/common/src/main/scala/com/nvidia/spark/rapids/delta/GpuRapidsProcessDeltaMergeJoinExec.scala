@@ -469,41 +469,29 @@ class GpuRapidsProcessDeltaMergeJoinIterator(
     val predCol = withResource(predicate.columnarEval(input)) { evaluated =>
       nullsAsFalse(evaluated.getBase)
     }
-    // Often every row takes the same side, for example when no row of the batch lacks a match or
-    // a clause condition holds for every row that reaches it. Then neither half is copied.
-    val side = closeOnExcept(predCol) { _ =>
-      if (withResource(predCol.all())(s => s.isValid && s.getBoolean)) {
-        Some(true)
-      } else if (withResource(predCol.any())(s => !(s.isValid && s.getBoolean))) {
-        Some(false)
-      } else {
-        None
-      }
-    }
-    side match {
-      case Some(matched) =>
-        predCol.close()
-        wholeBatchTo(matched, input, inputTypes)
-      case None =>
-        val table = closeOnExcept(predCol)(_ => GpuColumnVector.from(input))
-        withResource(table) { inTable =>
-          val matchedBatch = closeOnExcept(predCol) { _ =>
-            withResource(inTable.filter(predCol)) { matchedTable =>
-              GpuColumnVector.from(matchedTable, inputTypes)
-            }
-          }
-          closeOnExcept(matchedBatch) { _ =>
-            val notPredCol = withResource(predCol) { _ =>
-              predCol.not()
-            }
-            val notMatchedBatch = withResource(notPredCol) { _ =>
-              withResource(inTable.filter(notPredCol)) { notMatchedTable =>
-                GpuColumnVector.from(notMatchedTable, inputTypes)
+    withResource(predCol) { _ =>
+      withResource(GpuColumnVector.from(input)) { inTable =>
+        withResource(inTable.filter(predCol)) { matchedTable =>
+          // The first filter already counts the matching rows. When all or none match, which is
+          // common (no row of the batch lacks a match, or a condition holds for every row that
+          // reaches it), the whole batch goes to one side and the second filter is skipped. A
+          // split whose rows go both ways does the same work as before.
+          val matchedRows = matchedTable.getRowCount
+          if (matchedRows == input.numRows() || matchedRows == 0) {
+            wholeBatchTo(matched = matchedRows > 0, input, inputTypes)
+          } else {
+            val matchedBatch = GpuColumnVector.from(matchedTable, inputTypes)
+            closeOnExcept(matchedBatch) { _ =>
+              val notMatchedBatch = withResource(predCol.not()) { notPredCol =>
+                withResource(inTable.filter(notPredCol)) { notMatchedTable =>
+                  GpuColumnVector.from(notMatchedTable, inputTypes)
+                }
               }
+              (matchedBatch, notMatchedBatch)
             }
-            (matchedBatch, notMatchedBatch)
           }
         }
+      }
     }
   }
 
