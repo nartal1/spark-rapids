@@ -569,10 +569,6 @@ DV_FILE_NAME = re.compile(r"(?!_dv_writer_).*deletion_vector_[^.]+\.bin")
 @ignore_order
 @pytest.mark.skipif(not supports_delta_lake_deletion_vectors() or is_before_spark_353(),
     reason="Persistent-DV command acceleration requires Delta Lake DV support and Spark 3.5.3+")
-@pytest.mark.skipif(is_databricks_runtime(),
-                    reason="Databricks runs its own DV writer, not the one this test covers, and "
-                           "fails on partition values with spaces: "
-                           "https://github.com/NVIDIA/cudf-spark/issues/17194")
 @pytest.mark.parametrize("command", ["DELETE", "UPDATE", "MERGE_DELETE", "MERGE_UPSERT"])
 @pytest.mark.parametrize("random_prefixes", [False, True], ids=["plain", "random_prefixes"])
 def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes):
@@ -583,8 +579,8 @@ def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes
     existing DVs. This checks the wiring from the command to the DV writer and the results. That
     the writer overlaps its files is covered by GpuDeletionVectorWriterSuite. On a local table the
     GPU statements also run with a file system that records the thread writing each DV file, to
-    check that the command uses the concurrent writer. Databricks runs its own writer, so the
-    test is skipped there."""
+    check that the command uses the concurrent writer. Databricks runs its own writer, so that
+    check is skipped there."""
     data_path = spark_tmp_path + "/DELTA_DATA"
     num_files = 40
     num_rows = num_files * 10
@@ -603,7 +599,15 @@ def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes
         "spark.sql.shuffle.partitions": "1",
         # AQE is on: with it off the plan fails on Delta's own file lookup join, with or without
         # the concurrent DV writer. See https://github.com/NVIDIA/cudf-spark/issues/17147.
-        "spark.sql.adaptive.enabled": "true"})
+        "spark.sql.adaptive.enabled": "true",
+        # Databricks compacts the table in the background after a CPU UPDATE or low shuffle
+        # MERGE but not after the GPU one, which would leave the two tables with different DV
+        # files.
+        "spark.databricks.delta.update.enableForceBackgroundAutoCompact": "false",
+        "spark.databricks.delta.merge.lowShuffle.enableForceBackgroundAutoCompact": "false",
+        # The GPU MERGE that writes persistent DVs is the classic one. Databricks' CPU MERGE is a
+        # low shuffle merge by default, which rewrites the files an upsert touches instead.
+        "spark.databricks.delta.merge.lowShuffle.enabled": "false"})
     partition_expr = "IF(id % 2 = 0, 'x y', 'p%q')"
     def setup(spark):
         for path in [data_path + "/CPU", data_path + "/GPU"]:
@@ -631,12 +635,14 @@ def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes
     expected_command = "GpuMergeIntoCommand" if command.startswith("MERGE") \
         else "Gpu{}Command".format(command.capitalize())
     # The recording file system replaces the local one, so it only sees local tables. Session
-    # configs reach the Hadoop configuration that Delta passes to the DV writer.
-    is_local = "://" not in data_path or data_path.startswith("file:")
+    # configs reach the Hadoop configuration that Delta passes to the DV writer. Databricks
+    # persists the DVs with its own writer, which the recorder does not cover.
+    record_writer_threads = ("://" not in data_path or data_path.startswith("file:")) and \
+        not is_databricks_runtime()
     recorder = "com.nvidia.spark.rapids.tests.delta.DvWriterThreadRecordingFileSystem"
     gpu_conf = copy_and_update(conf, {"fs.file.impl": recorder,
                                       "fs.file.impl.disable.cache": "true"}) \
-        if is_local else conf
+        if record_writer_threads else conf
     def dv_file_names(path):
         # spark_tmp_path may be a Hadoop path that the Python process cannot list directly.
         # Random prefixes put the files in subdirectories.
@@ -654,21 +660,31 @@ def test_delta_dml_many_packed_dv_files(spark_tmp_path, command, random_prefixes
     def read_table(path):
         return with_cpu_session(lambda spark: spark.sql(
             "SELECT * FROM delta.`{}`".format(path)).sort("a").collect(), conf=conf)
+    def assert_no_compaction(path):
+        # A compaction on one side only rewrites its files and changes its DV file count.
+        operations = with_cpu_session(lambda spark: [r.operation for r in spark.sql(
+            "DESCRIBE HISTORY delta.`{}`".format(path)).select("operation").collect()],
+            conf=conf)
+        assert "OPTIMIZE" not in operations, \
+            "Unexpected compaction in Delta history: {}".format(operations)
 
     # A few files, then all files (some with a DV, most without), then all files again (all with).
     for step, condition in enumerate(["a < 5", "b = 3", "b = 5"]):
         with_cpu_session(lambda spark: spark.sql(
             statement(data_path + "/CPU", condition)).collect(), conf=conf)
-        markers_before = set(dv_file_names(data_path + "/GPU")) if is_local else set()
+        markers_before = set(dv_file_names(data_path + "/GPU")) \
+            if record_writer_threads else set()
         assert_rapids_delta_write(
             lambda spark: spark.sql(statement(data_path + "/GPU", condition)).collect(),
             conf=gpu_conf, expected_command=expected_command)
+        assert_no_compaction(data_path + "/CPU")
+        assert_no_compaction(data_path + "/GPU")
         cpu_dvs = dv_file_count(data_path + "/CPU")
         assert cpu_dvs >= 1
         if step > 0:
             assert cpu_dvs > 5, "Expected the CPU statement to persist many DV files"
         assert dv_file_count(data_path + "/GPU") == cpu_dvs
-        if is_local and step > 0:
+        if record_writer_threads and step > 0:
             # Many files in one task are written by the concurrent writer's threads. Only the
             # markers this statement added count, as earlier statements leave theirs behind.
             writers = [n for n in set(dv_file_names(data_path + "/GPU")) - markers_before

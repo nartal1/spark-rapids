@@ -168,7 +168,7 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
         None
       }
       // Match the encoded file-path key used by Delta's existing-DV lookup join.
-      (SparkPath.fromPath(new Path(path)).urlEncoded, path, existingDv)
+      (SparkPath.fromPath(new Path(path)).urlEncoded, existingDv)
     }.toArray
     require(fileMetadata.map(_._1).distinct.length == fileMetadata.length,
       "Different DELETE candidate files have the same encoded scan path")
@@ -261,8 +261,10 @@ private[rapids] object GpuDeletionVectorBitmapGenerator {
               val bitmap = new RoaringBitmapArray()
               parts.foreach(bytes => bitmap.or(RoaringBitmapArray.readFrom(bytes)))
               bitmap.runOptimize()
-              val (_, path, existingDv) = fileMetadata(fileId.toInt)
-              newDvData(path, existingDv,
+              // DBR parses the DV's file path as a URI, so pass the encoded path, as
+              // input_file_name() returns it, not the candidate-file map's decoded key.
+              val (encodedPath, existingDv) = fileMetadata(fileId.toInt)
+              newDvData(encodedPath, existingDv,
                 bitmap.serializeAsByteArray(RoaringBitmapArrayFormat.Portable),
                 bitmap.cardinality)
             }
